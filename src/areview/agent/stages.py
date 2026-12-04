@@ -6,7 +6,7 @@ import json
 from dataclasses import dataclass, replace
 from typing import Any
 
-from areview.agent import prompts
+from areview.agent import profiles, prompts
 from areview.context.tools import RepoTools
 from areview.context.untrusted import wrap
 from areview.llm.base import LLM, StageConfig, Tier, ToolSpec, strict_object
@@ -101,9 +101,36 @@ def _stage(base: StageConfig, effort: str | None) -> StageConfig:
 def analyze(
     llm: LLM, tools: RepoTools, brief: str, effort: str | None = None
 ) -> list[ModelCandidate]:
+    return _candidates(llm, tools, brief, _stage(ANALYZE, effort), prompts.ANALYZE)
+
+
+def analyze_profile(
+    llm: LLM,
+    tools: RepoTools,
+    brief: str,
+    profile: profiles.Profile,
+    effort: str | None = None,
+) -> list[ModelCandidate]:
+    """One specialised pass: same tools and verifier, narrower brief and categories."""
+    stage = _stage(StageConfig(profile.stage, Tier.FRONTIER, effort="high", max_turns=15), effort)
+    categories = [c.value for c in profile.categories]
+    return _candidates(llm, tools, brief, stage, profiles.system_prompt(profile), categories)
+
+
+def _candidates(
+    llm: LLM,
+    tools: RepoTools,
+    brief: str,
+    stage: StageConfig,
+    system: str,
+    categories: list[str] | None = None,
+) -> list[ModelCandidate]:
+    properties = bug_properties_schema()
+    if categories is not None:
+        properties["bug_category"] = {"type": "string", "enum": categories}
     item = strict_object(
         {
-            **bug_properties_schema(),
+            **properties,
             "symbol": {"type": "string"},
             "evidence": {
                 "type": "string",
@@ -116,9 +143,7 @@ def analyze(
         "Submit candidate bugs (empty list if none).",
         strict_object({"candidates": {"type": "array", "items": item}}),
     )
-    out = llm.run_tool_loop(
-        _stage(ANALYZE, effort), prompts.ANALYZE, brief, tools.specs(), terminal
-    )
+    out = llm.run_tool_loop(stage, system, brief, tools.specs(), terminal)
     cands: list[ModelCandidate] = []
     keys = set(bug_properties_schema())
     for c in out.get("candidates", []):

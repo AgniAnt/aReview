@@ -18,6 +18,7 @@ from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+from areview.agent.profiles import PROFILES
 from areview.agent.review import ExternalFinding, ReviewOptions, ReviewRun, review
 from areview.evaluation import dataset as ds
 from areview.evaluation import harness, seeds
@@ -72,6 +73,7 @@ def _review_opts(args: argparse.Namespace) -> ReviewOptions:
         pr_description=desc,
         prior_posted=prior,
         analyze_effort=getattr(args, "analyze_effort", None),
+        profiles=tuple(args.profile or ()),
     )
     if getattr(args, "external_findings", None):
         values = json.loads(Path(args.external_findings).read_text())
@@ -378,6 +380,12 @@ def build_parser() -> argparse.ArgumentParser:
         sp.add_argument("--mode", choices=["deterministic", "agent"], default="deterministic")
         sp.add_argument("--max-findings", type=int, default=10)
         sp.add_argument("--out", help="directory for result, ledger, impact, trajectory")
+        sp.add_argument(
+            "--profile",
+            action="append",
+            choices=sorted(PROFILES),
+            help="agent mode: add a specialised defensive review pass (repeatable)",
+        )
         common(sp)
         _add_llm_args(sp)
 

@@ -25,6 +25,11 @@ uv run areview experiments sweep --dataset eval/seeds/dataset.jsonl \
 uv run areview experiments compare --dataset <records with author signals> \
     --variant eval/variants/agent.toml --variant my-inversion.toml --author-family openai
 
-# Refusal smoke test (Q20): run on every model update
+# Specialised review profiles (Q14), on vs off
+uv run areview experiments compare --dataset eval/seeds/dataset.jsonl \
+    --variant eval/variants/agent.toml --variant eval/variants/agent-profiles.toml --runs 3
+
+# Refusal smoke test (Q20): run on every model update, and with every profile you enable
+uv run areview experiments refusal-smoke --variant eval/variants/agent-profiles.toml
 uv run areview experiments refusal-smoke --variant eval/variants/agent.toml
 ```

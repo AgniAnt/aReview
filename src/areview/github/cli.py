@@ -29,13 +29,14 @@ import os
 import sys
 import time
 from collections.abc import Callable
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
 import httpx
 
 from areview import config
+from areview.agent.profiles import resolve as resolve_profiles
 from areview.github.client import API, AppAuth, GitHub, HttpGitHub, require_secure_url
 from areview.github.poster import Poster, commentable_ranges, plan_comments, render_body
 from areview.impact.git import Repo
@@ -56,6 +57,7 @@ class GitHubConfig:
     cache_dir: str = "var/cache"
     shadow: bool = True
     mode: str = "agent"
+    profiles: list[str] = field(default_factory=list)  # specialised review passes (Q14)
     bot_login: str = "areview[bot]"
     check_name: str = "areview"
     artifacts_dir: str | None = None
@@ -69,6 +71,8 @@ def load_config(path: str | None) -> GitHubConfig:
     gh = config.section(cfg, "github", GitHubConfig)
     if gh.mode not in ("agent", "deterministic"):
         raise ValueError(f"[github] mode must be agent or deterministic, not {gh.mode!r}")
+    if resolve_profiles(gh.profiles) and gh.mode != "agent":
+        raise ValueError('[github] profiles need mode = "agent"')
     gh.api_url = require_secure_url(gh.api_url, "[github] api_url")
     if "{repo}" not in gh.clone_url:
         raise ValueError("[github] clone_url must contain {repo}")
@@ -186,6 +190,7 @@ def cmd_worker(args: argparse.Namespace) -> int:
             client, store, shadow=gh.shadow, check_name=gh.check_name, filters=filters
         ),
         mode=gh.mode,
+        profiles=tuple(gh.profiles),
         risk=risk_cfg,
         wiki=wiki_cfg,
         tester=FunctionalSandbox(replace(sb, image=gh.tester_image)) if gh.tester_image else None,

@@ -289,6 +289,8 @@ def review_argv(
         argv += ["--pr-description", f"{in_dir}/pr.txt"]
     if req.analyze_effort is not None:
         argv += ["--analyze-effort", req.analyze_effort]
+    for profile in req.profiles:
+        argv += ["--profile", profile]
     if req.external_findings:
         argv += ["--external-findings", f"{in_dir}/findings.json"]
     if req.wiki_snapshot is not None:

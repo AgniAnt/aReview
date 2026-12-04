@@ -57,6 +57,7 @@ class Worker:
         wiki: WikiConfig | None = None,
         tester: FunctionalSandbox | None = None,
         artifacts_dir: Path | None = None,
+        profiles: tuple[str, ...] = (),
     ) -> None:
         self.store = store
         self.github_factory = github_factory
@@ -69,6 +70,7 @@ class Worker:
         self.wiki = wiki
         self.tester = tester
         self.artifacts_dir = artifacts_dir
+        self.profiles = profiles
         if tester is not None and artifacts_dir is None:
             raise ValueError("functional tester requires a private artifact directory")
 
@@ -131,6 +133,7 @@ class Worker:
                 mode=self.mode,
                 pr_description=str(job.payload.get("pr_body", "")),
                 trusted_base=job.base_sha,
+                profiles=self.profiles,
                 prior_posted=plan.prior_posted,
                 extra={
                     "repo": job.repo,

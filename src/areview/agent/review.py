@@ -19,7 +19,7 @@ from typing import Any
 
 from pydantic import ValidationError
 
-from areview.agent import dependencies, stages
+from areview.agent import dependencies, profiles, stages
 from areview.agent.render import candidate_to_bug
 from areview.context import review_md
 from areview.context.tools import RepoTools
@@ -50,6 +50,7 @@ class ReviewOptions:
     extra_context: list[tuple[str, str]] = field(default_factory=list)  # (title, untrusted text)
     external_findings: list[ExternalFinding] = field(default_factory=list)  # already verified
     analyze_effort: str | None = None  # override analyze/verify effort (e.g. "max" for High band)
+    profiles: tuple[str, ...] = ()  # optional specialised passes (agent mode); see agent.profiles
 
 
 @dataclass(frozen=True)
@@ -117,6 +118,10 @@ def review(
         detail = f"impact analysis crashed: {type(e).__name__}: {e}"
         return ReviewRun(Incomplete(IncompleteReason.BRANCH_FAILED, detail))
 
+    selected = profiles.resolve(opts.profiles)  # unknown names are configuration errors
+    if selected and opts.mode != "agent":
+        raise ValueError("review profiles need agent mode")
+
     run = ReviewRun(Complete(BugReport(bugs=[])), impact=report.to_dict())
     pending: list[_Pending] = []
     try:
@@ -161,7 +166,7 @@ def review(
         if llm is None:
             raise ValueError("agent mode needs an LLM")
         try:
-            pending += _agent_branch(repo, report, opts, llm, run, pending)
+            pending += _agent_branch(repo, report, opts, selected, llm, run, pending)
         except BudgetExceeded as e:
             return _finish_incomplete(run, llm, IncompleteReason.BUDGET_REACHED, str(e))
         except LLMRefusal as e:
@@ -217,6 +222,7 @@ def _agent_branch(
     repo: Repo,
     report: ImpactReport,
     opts: ReviewOptions,
+    selected: tuple[profiles.Profile, ...],
     llm: LLM,
     run: ReviewRun,
     confirmed: list[_Pending],
@@ -294,21 +300,34 @@ def _agent_branch(
         ]
         if part
     )
-    candidates = stages.analyze(llm, tools, analyze_brief, effort=opts.analyze_effort)
+    proposed: list[tuple[str, tuple[BugCategory, ...] | None, stages.ModelCandidate]] = [
+        ("analyze", None, c)
+        for c in stages.analyze(llm, tools, analyze_brief, effort=opts.analyze_effort)
+    ]
+    # Each requested profile is decision-critical too: its failure fails the review (D13).
+    for profile in selected:
+        found = stages.analyze_profile(
+            llm, tools, analyze_brief, profile, effort=opts.analyze_effort
+        )
+        proposed += [(profile.source, profile.categories, c) for c in found]
 
     # Verify each candidate independently, in fresh contexts (D1).
-    valid: list[tuple[stages.ModelCandidate, Bug]] = []
+    valid: list[tuple[str, stages.ModelCandidate, Bug]] = []
     out: list[_Pending] = []
-    for c in candidates:
+    for source, allowed, c in proposed:
         try:
             bug = Bug.model_validate(c.bug)
         except ValidationError as e:
-            run.ledger.append(_invalid_entry(report.head, "analyze", c.symbol, str(e)))
+            run.ledger.append(_invalid_entry(report.head, source, c.symbol, str(e)))
             continue
-        valid.append((c, bug))
+        if allowed is not None and bug.bug_category not in allowed:
+            error = f"{bug.bug_category.value} is outside the {source} categories"
+            run.ledger.append(_invalid_entry(report.head, source, c.symbol, error))
+            continue
+        valid.append((source, c, bug))
 
-    def _verify(item: tuple[stages.ModelCandidate, Bug]) -> stages.VerifierVerdict:
-        c, bug = item
+    def _verify(item: tuple[str, stages.ModelCandidate, Bug]) -> stages.VerifierVerdict:
+        _, c, bug = item
         return stages.verify(
             llm, tools, c, _file_diff(diff, bug.changed_file), effort=opts.analyze_effort
         )
@@ -316,9 +335,9 @@ def _agent_branch(
     with ThreadPoolExecutor(max_workers=max(1, opts.verify_workers)) as pool:
         verdicts = list(pool.map(_verify, valid))
 
-    for (c, bug), v in zip(valid, verdicts, strict=True):
+    for (source, c, bug), v in zip(valid, verdicts, strict=True):
         symbol = c.symbol or _enclosing_symbol(report, bug)
-        p = _Pending("analyze", bug, symbol, Verdict(v.verdict), v.reason, v.evidence or c.evidence)
+        p = _Pending(source, bug, symbol, Verdict(v.verdict), v.reason, v.evidence or c.evidence)
         if v.is_nit:
             p.disposition = Disposition.DROPPED_NIT
         elif v.verdict != "confirmed" or not (v.evidence or c.evidence).strip():

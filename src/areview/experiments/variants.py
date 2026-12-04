@@ -10,6 +10,7 @@ A `Variant` is one reviewer setup loaded from TOML or JSON:
     wiki = false                # caller maps this to ReviewOptions.extra_tools
     depth = 2
     max_findings = 10
+    profiles = []               # specialised review passes (Q14), agent mode only
 
     [models]
     cheap = "small-model"       # find_context
@@ -35,6 +36,7 @@ from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
+from areview.agent.profiles import resolve as resolve_profiles
 from areview.agent.review import ReviewOptions, ReviewRun, review
 from areview.evaluation.dataset import DatasetRecord
 from areview.impact.git import Repo
@@ -61,6 +63,7 @@ class Variant:
     wiki: bool = False
     depth: int = 2
     max_findings: int = 10
+    profiles: tuple[str, ...] = ()  # specialised review passes (Q14)
     notes: str = ""
     verify_model: str = ""
 
@@ -78,6 +81,9 @@ class Variant:
                 raise ValueError(f"{self.name}: unknown effort stage {stage!r}; use {STAGES}")
             if level not in EFFORT_LEVELS:
                 raise ValueError(f"{self.name}: effort {level!r} not in {EFFORT_LEVELS}")
+        resolve_profiles(self.profiles)
+        if self.profiles and self.mode != "agent":
+            raise ValueError(f"{self.name}: profiles need agent mode")
         if self.verifiers < 1:
             raise ValueError(f"{self.name}: verifiers must be >= 1")
         if self.vote_threshold is not None and not 1 <= self.vote_threshold <= self.verifiers:
@@ -101,6 +107,7 @@ class Variant:
         if unknown:
             raise ValueError(f"variant has unknown keys: {sorted(unknown)}")
         d["effort"] = {str(k): str(v) for k, v in (d.get("effort") or {}).items()}
+        d["profiles"] = tuple(str(p) for p in d.get("profiles") or ())
         return cls(**d)
 
     def to_dict(self) -> dict[str, Any]:
@@ -188,6 +195,7 @@ def options_for(variant: Variant, extra_tools: list[ToolSpec] | None = None) -> 
         mode=variant.mode,
         depth=variant.depth,
         max_findings=variant.max_findings,
+        profiles=variant.profiles,
         extra_tools=list(extra_tools or []),
     )
 
