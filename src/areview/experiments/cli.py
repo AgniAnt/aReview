@@ -4,6 +4,8 @@ areview experiments compare   --dataset D --variant a.toml --variant b.toml --ru
 areview experiments sweep     --dataset D --variant base.toml [--state S] [--force]
 areview experiments inversion --repo PATH --rev REF [--base REF] [--branch NAME]
 areview experiments nightly   --repo owner/name --store DB --checkout PATH [--dry-run]
+areview experiments prepare-wiki --dataset D --wiki-db W.db --out D2.jsonl [--labels L]
+areview experiments refusal-smoke --variant agent.toml
 """
 
 from __future__ import annotations
@@ -216,6 +218,31 @@ def cmd_nightly(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_prepare_wiki(args: argparse.Namespace) -> int:
+    from areview.evaluation.labels import load_labels
+    from areview.experiments import wiki_prep
+
+    labels = load_labels(Path(args.labels)) if args.labels else None
+    prepared = wiki_prep.prepare(ds.load(Path(args.dataset)), Path(args.wiki_db), labels)
+    wiki_prep.write(prepared.records, Path(args.out))
+    print(json.dumps(prepared.to_dict(), indent=2))
+    return 0
+
+
+def cmd_refusal_smoke(args: argparse.Namespace) -> int:
+    from areview.experiments import smoke
+
+    variant = variants.load(Path(args.variant))
+    if variant.mode != "agent":
+        raise ValueError("the refusal smoke test needs an agent-mode variant")
+    rows = smoke.run(variants.reviewer_for(variant, variants.live_llm_factory))
+    for row in rows:
+        print(f"{row.pr_id:<48} {row.status} {row.detail}")
+    failed = [r for r in rows if r.status != "complete"]
+    print(f"{len(rows) - len(failed)}/{len(rows)} security and injection records reviewed")
+    return 1 if failed else 0
+
+
 def register(subparsers: Any) -> None:
     p = subparsers.add_parser("experiments", help="A/B runs, effort sweep, inversion, nightly")
     sub = p.add_subparsers(dest="ecmd", required=True)
@@ -251,6 +278,17 @@ def register(subparsers: Any) -> None:
     sp.add_argument("--state", default="eval/experiments/sweep.json", help="stored sweep result")
     sp.add_argument("--force", action="store_true", help="re-run even if the models are unchanged")
     sp.set_defaults(func=cmd_sweep)
+
+    sp = sub.add_parser("prepare-wiki", help="build base-commit wikis for a wiki on/off run")
+    sp.add_argument("--dataset", required=True)
+    sp.add_argument("--wiki-db", required=True, help="new SQLite file")
+    sp.add_argument("--out", required=True, help="dataset copy with meta.wiki_key set")
+    sp.add_argument("--labels", help="confirmed labels to attach as past bugs (train, earlier)")
+    sp.set_defaults(func=cmd_prepare_wiki)
+
+    sp = sub.add_parser("refusal-smoke", help="fail if the models refuse security review (Q20)")
+    sp.add_argument("--variant", required=True, help="agent-mode variant TOML/JSON")
+    sp.set_defaults(func=cmd_refusal_smoke)
 
     sp = sub.add_parser("inversion", help="detect the author model of a change (D12)")
     sp.add_argument("--repo", default=".")

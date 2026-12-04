@@ -1,0 +1,5 @@
+name = "panel-3"
+mode = "agent"
+family = "openai"
+verifiers = 3
+vote_threshold = 2
