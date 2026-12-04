@@ -4,6 +4,8 @@ AI-assisted code review that posts only bug findings, each backed by evidence. T
 
 The reviewer runs locally or as a GitHub App. The worker supports containerized reviews, a findings ledger, author feedback, functional regression tests, a per-repository wiki, and advisory risk checks. The experiment CLI evaluates model, effort, and context changes against a labelled dataset.
 
+What has been verified, with measured results and the criteria still blocked on people or live access, is in [`docs/verification-report.md`](docs/verification-report.md).
+
 ## Setup
 
 ```sh
@@ -36,7 +38,9 @@ enabled = false
 tickets = false
 ```
 
-Build the review image using the sandbox instructions. Then start the receiver and worker with the same configuration and database. Use `mode = "agent"` after configuring the model proxy. The worker processes review, approval, and feedback jobs. It also processes default-branch refreshes when the wiki is enabled. Linked tickets use GitHub Issues read permission.
+The worker requests every installation token down-scoped, with contents read only. For GitHub Enterprise Server, set `[github].api_url` and `clone_url`.
+
+Build the review image and create the isolated network using the sandbox instructions. Then start the receiver and worker with the same configuration and database. Use `mode = "agent"` after configuring the model proxy. The worker processes review, approval, and feedback jobs. It also processes default-branch refreshes when the wiki is enabled. Linked tickets use GitHub Issues read permission.
 
 ```sh
 uv run areview github --config areview.toml serve
@@ -44,7 +48,7 @@ uv run areview github --config areview.toml worker
 uv run areview feedback metrics --db var/areview.db --html > review-metrics.html
 ```
 
-Keep inline posting and risk enforcement in shadow/advisory mode until the shadow findings and historical risk decisions have been reviewed. Enable the feedback filter and wiki separately after evaluating their effects on precision. Stability is measured by repeated eval runs. Merge and canonical Git revert events feed the weekly metrics from webhooks. Incidents can be recorded with `areview risk event`.
+Keep inline posting and risk enforcement in shadow/advisory mode until the shadow findings and historical risk decisions have been reviewed (see [Rollout gates](#rollout-gates)). Enable the feedback filter and wiki separately after evaluating their effects on precision. Stability is measured by repeated eval runs. Merge and canonical Git revert events feed the weekly metrics from webhooks. Incidents can be recorded with `areview risk event`.
 
 Set `[github].artifacts_dir` to a private directory to retain trajectories and tester evidence. Setting `tester_image` in the same table enables the separate offline tester. Its image needs the app's runtime and cached locked dependencies. The fixture runs with Python and Git. [Sandbox setup](docker/README.md) · [Functional flow fixture](examples/flows/README.md)
 
@@ -119,6 +123,39 @@ Each review has a token cap (`--max-tokens`, default 2M). Hitting the cap yields
 - `areview wiki crawl --help` shows how to index a checkout. `wiki enqueue-crawl` queues a full refresh. `wiki batch-submit` and `wiki batch-apply` support model summaries through an OpenAI-compatible Batch endpoint. The GitHub worker supplies bounded per-PR wiki and ticket inputs to the review container. For a trusted local checkout, use `review --mode agent --wiki-config areview.toml --wiki-repo OWNER/REPO` to include the configured read-only MCP tools.
 - `areview experiments compare --help` covers wiki-on/off runs, verifier-model inversion, and verifier panels. `experiments sweep` measures reasoning effort. `experiments nightly --dry-run` previews eligible backlog issues. Use `--batch-submit MODEL` followed by `--batch-id ID --dry-run` to preview the findings a Batch verifier confirmed.
 
+## Rollout gates
+
+None of these change configuration; each reports whether there is enough evidence.
+
+```sh
+# Shadow precision (before posting inline comments). A person fills in "outcome".
+uv run areview feedback shadow-sample --db var/areview.db --repo OWNER/REPO > sample.jsonl
+uv run areview feedback shadow-label  --db var/areview.db --repo OWNER/REPO --file sample.jsonl --labeler YOUR-NAME
+uv run areview feedback shadow-report --db var/areview.db --repo OWNER/REPO --bar 0.8
+
+# Comment filter (before filter_enabled = true): precision on a later period
+uv run areview feedback holdout --db var/areview.db --repo OWNER/REPO --human-only
+
+# Risk bands (before advisory = false): replay history for code owners to review
+uv run areview risk history --records eval/reverts --repo eval/corpus/django_django --out runs/risk-history
+
+# Wiki (before enabled = true) and model experiments
+cat eval/variants/README.md
+```
+
+## Verification
+
+```sh
+uv run pytest -q
+python docker/integration/check.py --out runs/integration        # Linux host with Docker
+python docker/integration/check.py --local --out runs/local      # wiring only, no containers
+uv run --extra browser python examples/flows/verify_browser.py --out runs/browser
+uv run python examples/flows/make_eval_records.py --out eval/seeds-flows
+uv run areview eval --dataset eval/seeds-flows/dataset.jsonl --split all --tester
+```
+
+CI is defined in [`ci/github-actions.yml`](ci/github-actions.yml). It is not active until moved to `.github/workflows/`; the file's header has the command.
+
 ## Project rules
 
 Put a `review.md` at the repo root (or under `.github/` or `docs/`). It is read from the **base** branch, so a PR cannot change the rules it is reviewed under. A section that names path globs loads only when a matching file changes:
@@ -145,4 +182,7 @@ src/areview/
   wiki/        indexed context, tickets and MCP adapters
   risk/        change scoring, approval rules and audit records
   experiments/ model and effort comparisons, backlog verification
+docker/        review and tester images, sandbox setup, end-to-end container check
+examples/flows example app with sign-in and checkout verification skills
+eval/          label proposals (unconfirmed) and experiment variants
 ```
