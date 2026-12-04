@@ -152,8 +152,7 @@ def cmd_worker(args: argparse.Namespace) -> int:
             file=sys.stderr,
         )
         return 2
-    feedback_settings = {"filter_enabled": False, **raw.get("feedback", {})}
-    feedback_cfg = config.section({"feedback": feedback_settings}, "feedback", FeedbackConfig)
+    feedback_cfg = config.section(raw, "feedback", FeedbackConfig)
     risk_cfg = config.section(raw, "risk", RiskConfig)
     wiki_cfg = load_wiki_config(raw)
     if gh.bot_login not in risk_cfg.app_logins:

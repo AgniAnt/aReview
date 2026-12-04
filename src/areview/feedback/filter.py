@@ -136,11 +136,12 @@ class CommentFilter:
         index_repo(self.store, self.embedder, repo)
         past = self._past(repo)
         vectors = self.embedder.embed([bug_text(b) for b in bugs])
-        return [self._decide(b, v, past) for b, v in zip(bugs, vectors, strict=True)]
+        return [self.decide(b, v, past) for b, v in zip(bugs, vectors, strict=True)]
 
-    def _decide(
+    def decide(
         self, bug: Bug, vec: list[float], past: list[tuple[int, str, list[float]]]
     ) -> Decision:
+        """The similarity rule alone: `past` holds (finding row, outcome, vector)."""
         rejected: list[Match] = []
         fixed: list[Match] = []
         for row, outcome, pv in past:

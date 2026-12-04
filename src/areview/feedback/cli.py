@@ -4,6 +4,10 @@
     areview feedback metrics   --db areview.db [--repo o/r] [--weeks 8] [--json]
     areview feedback recurring --db areview.db --repo o/r [--min-prs 3] [--days 90]
     areview feedback filter-check --db areview.db --repo o/r --bugs bugs.json
+    areview feedback shadow-sample --db areview.db --repo o/r --count 50 > sample.jsonl
+    areview feedback shadow-label  --db areview.db --repo o/r --file sample.jsonl --labeler NAME
+    areview feedback shadow-report --db areview.db --repo o/r --bar 0.8
+    areview feedback holdout --db areview.db --repo o/r [--split-at 2026-12-01] [--human-only]
 
 `--db` defaults to $AREVIEW_DB. `process` needs GitHub read access: a GitHub
 App (AREVIEW_GITHUB_APP_ID + AREVIEW_GITHUB_PRIVATE_KEY_PATH, using each job's
@@ -19,11 +23,13 @@ import logging
 import os
 import sys
 import time
+from dataclasses import replace
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 from areview import config
-from areview.feedback import FeedbackConfig
+from areview.feedback import FeedbackConfig, evaluate
 from areview.feedback import metrics as metrics_mod
 from areview.feedback.embed import make_embedder
 from areview.feedback.filter import make_filter
@@ -70,6 +76,35 @@ def register(subparsers: Any) -> None:
     sp.add_argument("--days", type=int, default=90)
     sp.set_defaults(func=cmd_recurring)
 
+    sp = sub.add_parser("shadow-sample", help="export unlabelled findings for a person to label")
+    common(sp)
+    sp.add_argument("--repo", required=True)
+    sp.add_argument("--count", type=int, default=50)
+    sp.set_defaults(func=cmd_shadow_sample)
+
+    sp = sub.add_parser("shadow-label", help="import a person's outcome labels")
+    common(sp)
+    sp.add_argument("--repo", required=True)
+    sp.add_argument("--file", type=Path, required=True, help="a filled-in shadow-sample file")
+    sp.add_argument("--labeler", required=True, help="name of the person who judged them")
+    sp.set_defaults(func=cmd_shadow_label)
+
+    sp = sub.add_parser("shadow-report", help="precision from human labels; exit 1 below the bar")
+    common(sp)
+    sp.add_argument("--repo", required=True)
+    sp.add_argument("--bar", type=float, required=True, help="precision bar the team set (Q15)")
+    sp.set_defaults(func=cmd_shadow_report)
+
+    sp = sub.add_parser("holdout", help="measure the comment filter on a later period")
+    common(sp)
+    sp.add_argument("--repo", required=True)
+    sp.add_argument("--history", type=Path, help="labelled findings as JSONL instead of --db")
+    sp.add_argument("--split-at", help="ISO date; the holdout starts here (UTC)")
+    sp.add_argument("--fraction", type=float, default=0.3, help="latest share held out")
+    sp.add_argument("--human-only", action="store_true", help="ignore machine-made labels")
+    sp.add_argument("--min-holdout", type=int, default=20)
+    sp.set_defaults(func=cmd_holdout)
+
     sp = sub.add_parser("filter-check", help="dry-run the comment filter on a bugs JSON file")
     common(sp)
     sp.add_argument("--repo", required=True)
@@ -109,7 +144,7 @@ def cmd_filter_check(args: argparse.Namespace) -> int:
     data = json.loads(args.bugs.read_text())
     raw = data["bugs"] if isinstance(data, dict) else data
     bugs = [Bug.model_validate(b) for b in raw]
-    filt = make_filter(_store(args), make_embedder(cfg), cfg)
+    filt = make_filter(_store(args), make_embedder(cfg), replace(cfg, filter_enabled=True))
     out = [
         {
             "summary": d.bug.summary,
@@ -122,6 +157,49 @@ def cmd_filter_check(args: argparse.Namespace) -> int:
         for d in filt.evaluate(args.repo, bugs)
     ]
     print(json.dumps(out, indent=2))
+    return 0
+
+
+def cmd_shadow_sample(args: argparse.Namespace) -> int:
+    for row in evaluate.shadow_sample(_store(args), args.repo, args.count):
+        print(json.dumps(row))
+    return 0
+
+
+def cmd_shadow_label(args: argparse.Namespace) -> int:
+    n = evaluate.import_labels(_store(args), args.repo, args.file, args.labeler)
+    print(json.dumps({"labelled": n, "labeler": args.labeler}))
+    return 0
+
+
+def cmd_shadow_report(args: argparse.Namespace) -> int:
+    cfg = _cfg(args)
+    report = evaluate.shadow_report(_store(args), args.repo, args.bar, cfg.min_labelled)
+    print(json.dumps(report, indent=2))
+    return 0 if report["meets_bar"] else 1
+
+
+def cmd_holdout(args: argparse.Namespace) -> int:
+    cfg = _cfg(args)
+    rows = (
+        evaluate.from_jsonl(args.history, args.repo)
+        if args.history
+        else evaluate.from_store(_store(args), args.repo)
+    )
+    split_at = None
+    if args.split_at:
+        when = datetime.fromisoformat(args.split_at)
+        split_at = (when if when.tzinfo else when.replace(tzinfo=UTC)).timestamp()
+    report = evaluate.holdout(
+        rows,
+        make_embedder(cfg),
+        cfg,
+        split_at=split_at,
+        fraction=args.fraction,
+        human_only=args.human_only,
+        min_holdout=args.min_holdout,
+    )
+    print(json.dumps({"repo": args.repo, **report}, indent=2))
     return 0
 
 

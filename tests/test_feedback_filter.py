@@ -10,6 +10,8 @@ from areview.schema.bugs import Bug, BugCategory
 from areview.store import Store
 from tests.test_feedback_support import REPO, bug, post
 
+ON = FeedbackConfig(filter_enabled=True)
+
 SUMMARY = "Missing None check before dereferencing the result of get_user"
 
 
@@ -58,7 +60,7 @@ def test_drops_bug_similar_to_three_rejected_and_records_why() -> None:
     store = Store(":memory:")
     rejected_rows = seed(store, wrong=2, fixed=0)
     rejected_rows.append(post(store, similar(150), outcome="doesnt_matter"))
-    filt = make_filter(store, HashingEmbedder())
+    filt = make_filter(store, HashingEmbedder(), ON)
     keep = unrelated(3)
     assert filt(REPO, [similar(7), keep]) == [keep]
     drops = drops_for(store, REPO)
@@ -71,24 +73,24 @@ def test_drops_bug_similar_to_three_rejected_and_records_why() -> None:
 def test_keeps_bug_with_fewer_than_three_rejected() -> None:
     store = Store(":memory:")
     seed(store, wrong=2, fixed=0)
-    assert make_filter(store, HashingEmbedder())(REPO, [similar(7)]) == [similar(7)]
+    assert make_filter(store, HashingEmbedder(), ON)(REPO, [similar(7)]) == [similar(7)]
 
 
 def test_keeps_bug_when_as_similar_to_fixed_ones() -> None:
     store = Store(":memory:")
     seed(store, wrong=3, fixed=3)
-    filt = make_filter(store, HashingEmbedder())
+    filt = make_filter(store, HashingEmbedder(), ON)
     [d] = filt.evaluate(REPO, [similar(7)])
     assert not d.drop and len(d.rejected) == 3 and len(d.fixed) == 3  # tie keeps
     store2 = Store(":memory:")
     seed(store2, wrong=4, fixed=3)
-    assert make_filter(store2, HashingEmbedder())(REPO, [similar(7)]) == []
+    assert make_filter(store2, HashingEmbedder(), ON)(REPO, [similar(7)]) == []
 
 
 def test_cold_start_disables_filter() -> None:
     store = Store(":memory:")
     seed(store, wrong=3, fixed=0, total=19)
-    filt = make_filter(store, HashingEmbedder())
+    filt = make_filter(store, HashingEmbedder(), ON)
     [d] = filt.evaluate(REPO, [similar(7)])
     assert not d.drop and d.reason.startswith("cold start: 19/20")
     post(store, unrelated(9), outcome="intentional")
@@ -100,10 +102,10 @@ def test_other_repos_and_threshold_are_respected() -> None:
     for i in range(3):
         post(store, similar(100 + i), repo="other/repo", outcome="wrong")
     seed(store, wrong=0, fixed=0)
-    assert make_filter(store, HashingEmbedder())(REPO, [similar(7)]) == [similar(7)]
+    assert make_filter(store, HashingEmbedder(), ON)(REPO, [similar(7)]) == [similar(7)]
     store2 = Store(":memory:")
     seed(store2, wrong=3, fixed=0)
-    strict = FeedbackConfig(filter_threshold=0.99)
+    strict = FeedbackConfig(filter_enabled=True, filter_threshold=0.99)
     assert make_filter(store2, HashingEmbedder(), strict)(REPO, [similar(7)]) == [similar(7)]
     off = FeedbackConfig(filter_enabled=False)
     assert make_filter(store2, HashingEmbedder(), off)(REPO, [similar(7)]) == [similar(7)]
@@ -116,7 +118,7 @@ def test_relabel_takes_effect_without_reembedding() -> None:
     assert index_repo(store, e, REPO) == 3
     assert index_repo(store, e, REPO) == 0
     store.update_finding(rows[0], outcome="intentional", outcome_source="human")
-    assert make_filter(store, e)(REPO, [similar(7)]) == [similar(7)]
+    assert make_filter(store, e, ON)(REPO, [similar(7)]) == [similar(7)]
     assert drops_for(store, REPO) == []
 
 
