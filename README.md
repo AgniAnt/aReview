@@ -26,6 +26,8 @@ db_path = "var/areview.db"
 cache_dir = "var/cache"
 shadow = true
 mode = "deterministic"
+flow_selection = "paths"   # or "analysis" / "model", see "Choosing flows"
+profiles = []              # agent mode only, see "Review profiles"
 
 [risk]
 advisory = true
@@ -52,6 +54,24 @@ Keep inline posting and risk enforcement in shadow/advisory mode until the shado
 
 Set `[github].artifacts_dir` to a private directory to retain trajectories and tester evidence. Setting `tester_image` in the same table enables the separate offline tester. Its image needs the app's runtime and cached locked dependencies. The fixture runs with Python and Git. [Sandbox setup](docker/README.md) · [Functional flow fixture](examples/flows/README.md)
 
+### Choosing flows
+
+With a `tester_image` set, `[github].flow_selection` decides which verification flows run.
+
+| Value | Order | Flows that run |
+|---|---|---|
+| `paths` (default) | tester, then review | Those whose path globs match a changed file |
+| `analysis` | review, then tester | Those, plus flows named by what change impact or Analyze observed (flow name, trigger word, or file path) |
+| `model` (agent mode) | review, then tester | Those, plus flows a cheap model asks for from the approved list |
+
+A flow is on the approved list only if the **target branch** marks it `model_selectable = true`, it is a functional flow with a `skill` document, and its category is `auth-regression`, `checkout-regression`, or `logic-error`. The selector has no tools and can only return names from that list. It cannot write steps or commands, name an address, remove a path-selected flow, or start a scanner. The tester checks each name against the base flow map again. A failed or refused selection leaves the review incomplete.
+
+The selector reads each approved flow's skill document, so keep real credentials out of those files. Measure a mode on a trusted dataset with `areview eval --tester --flow-selection analysis`; no real model has driven the selector yet.
+
+### Review profiles
+
+Profiles add specialised, defensive Analyze passes: `access-control`, `data-integrity`, `error-handling`, and `caller-compatibility`. Each is limited to its own bug categories and its candidates go through the same verifier. They cost extra model calls, are off by default, and have not been measured. Enable them with `--profile NAME`, `[github].profiles`, or an experiment variant, and run `experiments refusal-smoke` with the profiles you enable.
+
 ## Commands
 
 ```sh
@@ -64,6 +84,15 @@ uv run areview review --repo PATH --base BASE --head HEAD --out runs/pr-123
 # Review with models (Find Context -> Analyze -> Verify -> Submit)
 uv run areview review --mode agent --repo PATH --base BASE --head HEAD \
     --pr-description pr.txt --prior-ledger runs/pr-123/ledger.json --out runs/pr-123-r2
+
+# Agent mode with a specialised pass, recording which approved flows the model asks for
+uv run areview review --mode agent --profile access-control --select-flows \
+    --repo PATH --base BASE --head HEAD --out runs/pr-123
+
+# Check a merged commit's lockfiles against a pinned mirror, then write a tester image
+# build context that holds a prewarmed cache (see docker/README.md)
+uv run areview tester prewarm --repo PATH --ref SHA --trusted-branch main \
+    --mirror https://mirror.example/simple --context runs/prewarm
 
 # Eval: synthetic seeds, then score a reviewer (3 runs per PR, test split by default)
 uv run areview dataset make-seeds --out eval/seeds
@@ -158,7 +187,7 @@ CI is defined in [`ci/github-actions.yml`](ci/github-actions.yml). It is not act
 
 ## Project rules
 
-Put a `review.md` at the repo root (or under `.github/` or `docs/`). It is read from the **base** branch, so a PR cannot change the rules it is reviewed under. A section that names path globs loads only when a matching file changes:
+Put a `review.md` at the repo root (or under `.github/` or `docs/`). It is read from the PR's **target branch**, also on incremental rounds, so a PR cannot change the rules it is reviewed under. `areview review --trusted-base REF` names that branch when `--base` is something else. A section that names path globs loads only when a matching file changes:
 
 ```markdown
 ## Payments <!-- paths: payments/**, billing/*.py -->
@@ -178,7 +207,7 @@ src/areview/
   github/      webhook receiver, checkout, review worker and poster
   sandbox/     container runners, model proxy and egress checks
   feedback/    outcomes, metrics and comment filtering
-  tester/      base/head functional regression runner
+  tester/      base/head functional regression runner and dependency prewarm
   wiki/        indexed context, tickets and MCP adapters
   risk/        change scoring, approval rules and audit records
   experiments/ model and effort comparisons, backlog verification

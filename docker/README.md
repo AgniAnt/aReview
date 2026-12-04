@@ -124,6 +124,42 @@ workspace scratch, the read-only checkout, and no model or GitHub token. Put any
 browser runtime and offline package cache in its image. Use the review image for the
 standard-library fixture. [Fixture setup](../examples/flows/README.md)
 
+## Prewarm tester dependencies
+
+The tester installs offline. To give it the packages a trusted lockfile names, fill a
+cache from a pinned mirror and bake it into a derived tester image:
+
+```sh
+areview tester prewarm --repo /path/to/clone --ref <sha on main> --trusted-branch main \
+  --mirror https://mirror.example/simple --context /tmp/prewarm
+docker build --network <one that reaches only the mirror> -t areview-tester:myrepo /tmp/prewarm
+```
+
+Then set `[github].tester_image = "areview-tester:myrepo"`. Rebuild when the lockfile on
+the target branch changes.
+
+- Only a commit already on `--trusted-branch` is accepted, and only its `package.json`,
+  `package-lock.json` or `npm-shrinkwrap.json`, `pyproject.toml`, and `uv.lock` are
+  read. No repository code enters the build context.
+- Every lockfile URL must be on the mirror or an `--allow-host`, with a sha256 or
+  stronger hash. npm lockfiles may also name `registry.npmjs.org`, which npm rewrites to
+  the mirror. uv fetches lockfile URLs as written, so lock against the mirror
+  (`uv lock --default-index <mirror>`).
+- Git, path, URL, and workspace dependencies, source-only Python packages, and mirrors
+  that need credentials are refused or unsupported.
+- npm runs with `--ignore-scripts` and uv with `--no-build`.
+- These checks cannot see where a mirror redirects. Restrict the build host's network to
+  the mirror; the command does not do that for you.
+- npm lockfiles need Node and npm in the base image. The shipped images do not have them.
+- The tester's `/tmp` is mounted `noexec`, so compiled extensions and native binaries
+  installed there do not load. Pure-Python and pure-JavaScript dependencies do. Large
+  caches may need a bigger `[sandbox].tmp_size`.
+- Start the app through the installed environment, for example
+  `command = ".venv/bin/python app/server.py"`.
+
+Use `--cache-dir DIR` instead of `--context` to fill a directory for a host-side tester
+(`AREVIEW_PACKAGE_CACHE=DIR`), or neither to only check the lockfiles.
+
 ## 5. Check and run
 
 ```sh
@@ -144,4 +180,5 @@ and drives signed webhooks through the receiver, worker, sandbox, proxy, and pos
 against a fake GitHub and a fake model service. It needs Docker and outbound access to
 `outside_url` for its positive control, and no production secrets. Run it on the Linux
 host that will run the worker (the host probe is only meaningful there). The workflow in
-`ci/github-actions.yml` runs it on every pull request once enabled.
+`ci/github-actions.yml` runs it on every pull request once enabled. It also covers
+model-assisted flow selection and a tester image prewarmed from a loopback mirror.

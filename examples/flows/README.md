@@ -23,8 +23,13 @@ and the runtimes used by the app and the flows. A custom browser flow also needs
 its browser and driver baked into that image. Configure browser request and write
 logs under `ARTIFACT_DIR` so the runner can stop on reported scope violations.
 
+Both flows here are marked `model_selectable`, so with
+`[github].flow_selection = "model"` the selector may ask for them when a change outside
+their path globs, such as a helper that sign-in imports, could affect the journey. It can
+only name flows; the steps stay the reviewed scripts on the base branch.
+
 When the app needs dependencies, populate the matching package cache in the
-tester image. The `install` command supports `npm ci` with `package-lock.json` or
+tester image with [`areview tester prewarm`](../../docker/README.md#prewarm-tester-dependencies). The `install` command supports `npm ci` with `package-lock.json` or
 `npm-shrinkwrap.json`, or `uv sync --frozen` or `uv sync --locked` with `uv.lock`.
 The tester runs each installer offline.
 

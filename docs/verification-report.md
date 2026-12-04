@@ -1,6 +1,6 @@
 # Verification report
 
-Run on 2026-12-04 and 2026-12-05. Companion to the [implementation plan](implementation-plan.md): what each exit criterion has behind it, what was measured, and what is still blocked.
+Run on 2026-12-04 and 2026-12-05. Test, container, browser, and baseline results below were re-run on 2026-12-05 at code commit `327a55f`; the corpus measurements (Phases 1, 2 real records, 8) are from the first pass. Companion to the [implementation plan](implementation-plan.md): what each exit criterion has behind it, what was measured, and what is still blocked.
 
 Three things were not available, and nothing below stands in for them:
 
@@ -15,17 +15,25 @@ Three things were not available, and nothing below stands in for them:
 | 0 Foundations | yes | Schema round-trip tests pass | CI has not run on GitHub; §2.1 defaults need sign-off |
 | 1 Change impact | yes | §4.1 example produces the failing caller; the binding checker answers `unknown` rather than `fails` when unsure; under 2 s on repositories of up to 250 Python files | The team has not set the speed target (see [Phase 1 timing](#phase-1-timing)) |
 | 2 Eval harness | yes | Deterministic baseline scored | 0 of the 50 real records are audited |
-| 3 Review agent | yes | Fault injection: a failed branch is `Incomplete`, never `{"bugs": []}` | Agent beating the baseline needs a model and audited records; precision bar (Q15) |
+| 3 Review agent | yes | Fault injection: a failed branch is `Incomplete`, never `{"bugs": []}`, including profile and flow-selection failures | Agent beating the baseline needs a model and audited records; precision bar (Q15) |
 | 4 GitHub, sandbox, ledger | yes | Webhook-to-comment round trip, forced failure, egress, and injection checks pass against fake services in real containers | Shadow precision on real PRs: needs an installation and human labels |
 | 5 Feedback | yes | Metrics and holdout commands work | No live repo; no outcome labels, so no precision change is measured; filter stays off |
 | 6 Tester | yes | Planted auth and checkout regressions caught with artifacts; clean changes produce no findings across 3 runs, on the example app | See [Phase 6 limits](#phase-6-limits) |
 | 7 Wiki and context | yes | Default is off, which is what an unrecorded A/B requires | The A/B result itself needs a model |
 | 8 Risk | yes | No hard-block path missed on 408 historical commits | Code owners have not reviewed the band distribution; the check stays advisory |
-| 9 Experiments | partly | Comparison, sweep, panel, inversion, nightly, and refusal tooling run end to end on the scripted service | No A/B result; TokenEconomizer trial not run; specialised reviewers (Q14) not built; DAST not enabled |
+| 9 Experiments | partly | Comparison, sweep, panel, inversion, nightly, and refusal tooling run end to end on the scripted service; optional specialised profiles (Q14) built | No A/B result; TokenEconomizer trial not run; DAST not enabled |
+
+## Test runs
+
+| Check | Result |
+|---|---|
+| Tests, macOS arm64, `browser` and `mcp` extras, npm 11.21.3 | 435 passed |
+| Tests, Ubuntu 24.04 arm64 VM | 432 passed, 3 skipped (browser test; two npm prewarm tests, no npm in the VM) |
+| `ruff format --check`, `ruff check`, `mypy --strict`, `uv lock --check` | clean |
 
 ## Phase 4: containers, shadow mode, and egress
 
-`python docker/integration/check.py` on an Ubuntu 24.04 arm64 virtual machine with Docker 29.5.2: **34 checks passed, 0 failed**. Signed webhooks went through the real receiver, worker, git checkout, sandbox, model proxy, preflight, and poster. GitHub and the model service were doubles.
+`python docker/integration/check.py` on an Ubuntu 24.04 arm64 virtual machine with Docker 29.5.2: **41 checks passed, 0 failed**. The `--local` variant, without containers: 16 passed. Signed webhooks went through the real receiver, worker, git checkout, sandbox, model proxy, preflight, and poster. GitHub and the model service were doubles.
 
 | Area | Checked |
 |---|---|
@@ -38,6 +46,8 @@ Three things were not available, and nothing below stands in for them:
 | Privilege | No token requested with contents write; nothing approved; no content, ref, or merge endpoint called |
 | Injection | Phrase in the PR body flagged, wrapped as untrusted, and followed by no privileged action |
 | Tester containers | HTTP and browser regressions reported with retained evidence; 3 clean changes each with no findings; scratch directories removed |
+| Flow selection | A broken helper outside every flow's path globs: path selection ran nothing; with the selector (scripted) the approved flows ran and the sign-in regression was reported. The selector request offered only its closed-list submission |
+| Prewarm | A tester image built its cache from a loopback mirror; with `--network none` it installed and caught a regression. The same pull request on the unwarmed image was reported incomplete |
 
 Defects found and fixed by this work:
 
@@ -47,6 +57,8 @@ Defects found and fixed by this work:
 4. A flow retry reused the dirty application server, so a one-off failure could be reported as a regression.
 5. File names, the impact summary, and some tool results reached prompts outside the untrusted wrapper.
 6. A method moved into a base class was reported as removed but still called (two false positives on one pytest record).
+7. On incremental rounds `review.md` was read from the previous reviewed head, which the pull request controls. It is now read from the target-branch commit.
+8. A flow that regressed without any changed file under its path globs produced no finding and the run looked clean. The finding is now attached to a changed line, labelled as not a diagnosis, and a run that cannot attach it is incomplete.
 
 Not covered: amd64, rootless Podman, IPv6-enabled networks, a worker talking to a remote Docker daemon (the host probe cannot see that host).
 
@@ -56,20 +68,38 @@ Not covered: amd64, rootless Podman, IPv6-enabled networks, a worker talking to 
 
 | Run | Result |
 |---|---|
-| Clean change, 3 runs | Both flows passed each time, 3.5 s per run |
+| Clean change, 3 runs | Both flows passed each time, 3.4 to 4.0 s per run |
 | Planted: sign-in rejects the right password | `auth-regression` on `app/auth.py` |
 | Planted: checkout total is wrong | `checkout-regression` on `app/checkout.py` |
 | Planted: checkout button calls a missing route (UI only) | `checkout-regression` on `app/web.py` |
 
 Each attempt wrote a video, a screenshot per step, a Playwright trace, a step log, and a request log. The script writes them with `summary.json` under `--out`.
 
+### Flow selection
+
+`[github].flow_selection` can review first and then add flows from observed behaviour (`analysis`) or ask a cheap model to pick from the flows the target branch marked `model_selectable` (`model`). The default stays `paths`.
+
+What the tests show, with a scripted model: the selector is given no tools; its names are a closed list read from the base commit, so a pull request cannot add to it or rewrite the steps it reads; unlisted names are dropped by the review and again by the tester; it cannot remove a path-selected flow; a refusal or malformed answer leaves the review incomplete. It ran over HTTP with the real `openai` SDK against the scripted service, and through the real worker and containers. **Nothing here measures whether a real model picks well, or whether either mode improves recall.** `areview eval --tester --flow-selection` measures that once there is a model and trusted records.
+
+Costs of turning it on: Analyze no longer sees tester findings, because it runs first; the risk check is published without test evidence and then updated.
+
 ### Phase 6 limits
 
-- The flows are scripted verification skills. A browser agent driven by a model (plan §2.2) is not built.
-- The worker runs the tester before analysis, so Analyze's suspected behaviours do not select flows there.
-- Installs run offline from a cache baked into the tester image. A pinned package mirror (Q29) is not wired up.
-- New lockfile names are held as `security` candidates for the analyst. npm, uv, Poetry, and requirements files are read; other ecosystems are not.
+- Flows are scripted verification skills. A browser agent driven by a model (plan §2.2) is not built; the model only chooses among reviewed flows.
+- In the default `paths` mode, observed behaviour does not select flows.
+- A finding from a flow chosen by behaviour or by the model may sit on a line that is not the cause.
 - Evidence is the example app only. No real application has been driven.
+- New lockfile names are held as `security` candidates for the analyst. npm, uv, Poetry, and requirements files are read; other ecosystems are not.
+
+### Dependency prewarm
+
+`areview tester prewarm` fills a package cache from a pinned mirror using only the manifest and lockfile of a merged commit; the tester installs from a private copy of it, offline.
+
+- Exercised: real `npm` and `uv` against a loopback mirror serving one hand-built package, mirror shut down, install from the cache alone; and the uv path in containers.
+- Not exercised: a real or authenticated mirror, a large dependency tree, npm inside a container (the shipped images have no Node).
+- The tester's `/tmp` is `noexec`, so compiled extensions installed there are refused by the loader (checked directly in the review image). Only pure-Python and pure-JavaScript dependencies work. Allowing execution there would loosen isolation; that is an owner decision and was not made.
+- The command checks what the lockfile asks for. It does not restrict the network of the host that runs it, and cannot see mirror redirects.
+- Whether an operator prewarm meets Q29, which assumed a mirror as the tester's one egress host, needs security sign-off.
 
 ## Phase 2: measured baselines
 
@@ -181,8 +211,9 @@ A full risk assessment over the 408 commits of the replay, 8 in parallel, took a
 | Nightly backlog sweep with Batch | Submit and collect tested over HTTP with the real `openai` SDK; no real Batch job |
 | Wiki Batch summaries | Same |
 | Refusal smoke test (Q20) | `experiments refusal-smoke` passes and fails correctly on the scripted service; not run on a real model |
+| Specialised reviewers (Q14) | Four defensive profiles (`access-control`, `data-integrity`, `error-handling`, `caller-compatibility`), off by default, each limited to its categories and verified like Analyze. Tested with a scripted model only: **no recall, precision, cost, or refusal result** |
 | DAST (Q9) | The tester has an optional report-reading hook, commented out in the example. No scanner, workflow, or scan was added or run |
-| TokenEconomizer trial (Q10), specialised reviewers (Q14) | Not done |
+| TokenEconomizer trial (Q10) | Not run. It needs a week of use on real repositories; `feedback metrics` reports cost per review per week, which would be the readout |
 
 ## CI
 
@@ -199,8 +230,10 @@ mkdir -p .github/workflows && git mv ci/github-actions.yml .github/workflows/ci.
 1. Enable CI (above).
 2. Confirm or replace the §2.1 defaults, including data retention (Q28).
 3. Confirm labels with `areview dataset confirm` until about 50 real records are audited (Q11).
-4. Configure a model endpoint, then run the agent eval, `refusal-smoke`, the wiki A/B, and the other experiments.
+4. Configure a model endpoint, then run the agent eval, `refusal-smoke`, the wiki A/B, the profile A/B, the flow-selection modes, and the other experiments.
 5. Create and install the GitHub App on one or two repositories in shadow mode.
 6. Label shadow findings (`feedback shadow-sample`, `shadow-label`) and set the precision bar for `shadow-report`.
 7. After real outcomes accumulate, run `feedback holdout --human-only`.
 8. Have code owners review the risk replay and the uncovered paths before making the check required.
+9. Decide which flows to mark `model_selectable`, confirm the prewarm approach against Q29 with security, and run it against the real mirror.
+10. Run the one-week TokenEconomizer trial (Q10), if it is still wanted.
