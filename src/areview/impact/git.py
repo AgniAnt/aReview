@@ -3,12 +3,18 @@
 from __future__ import annotations
 
 import subprocess
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
 
 
 class GitError(RuntimeError):
     pass
+
+
+def _text(body: bytes) -> str:
+    """Decode a blob the way `show` does (UTF-8 with replacement, universal newlines)."""
+    return body.decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
 
 
 @dataclass
@@ -53,6 +59,37 @@ class Repo:
             )
             self._blob_cache[key] = proc.stdout if proc.returncode == 0 else None
         return self._blob_cache[key]
+
+    def preload(self, sha: str, paths: Iterable[str]) -> None:
+        """Read many files through one `git cat-file --batch`, filling `show`'s cache.
+
+        One process per file dominates analysis time on large repositories. Anything
+        this cannot answer exactly is left for `show` to read on its own."""
+        wanted = [p for p in paths if (sha, p) not in self._blob_cache and "\n" not in p]
+        if not wanted:
+            return
+        proc = subprocess.run(
+            ["git", "-C", str(self.path), "cat-file", "--batch"],
+            input="".join(f"{sha}:{p}\n" for p in wanted).encode(),
+            capture_output=True,
+        )
+        if proc.returncode != 0:
+            return
+        data, at = proc.stdout, 0
+        for path in wanted:
+            end = data.find(b"\n", at)
+            if end < 0:
+                return
+            header, at = data[at:end], end + 1
+            if header.endswith(b" missing"):
+                continue
+            fields = header.split()
+            if len(fields) != 3 or not fields[2].isdigit():
+                return
+            size = int(fields[2])
+            body, at = data[at : at + size], at + size + 1
+            if fields[1] == b"blob":
+                self._blob_cache[(sha, path)] = _text(body)
 
     def ls_files(self, sha: str) -> list[str]:
         out = self.git("ls-tree", "-r", "--name-only", sha)

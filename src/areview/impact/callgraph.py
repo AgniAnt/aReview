@@ -108,6 +108,7 @@ def build_call_graph(repo: Repo, sha: str, files: list[str] | None = None) -> Ca
     paths = [p for p in (files if files is not None else repo.ls_files(sha)) if p.endswith(".py")]
     trees: dict[str, ast.Module] = {}
     errors: dict[str, str] = {}
+    repo.preload(sha, paths)
     for p in paths:
         src = repo.show(sha, p)
         if src is None:

@@ -147,3 +147,36 @@ def test_unparseable_file_in_diff_is_skipped_not_fatal() -> None:
     pdf, py = parse_diff(diff)
     assert pdf.path == "doc.pdf" and not pdf.head_lines
     assert py.path == "u.py" and py.head_lines == {1}
+
+
+def test_batched_blob_reads_match_single_reads(make_repo: MakeRepo) -> None:
+    files = {
+        "plain.py": "X = 1\n",
+        "no newline.py": "Y = 2",
+        "crlf.py": "a = 1\r\nb = 2\r\n",
+        "empty_dir/inner.py": "\n",
+        "unicode_é.py": "S = 'é'\n",
+        "last.py": "Z = 3\n",
+    }
+    repo, base, head = make_repo(files, {"plain.py": "X = 2\n"})
+    (repo.path / "latin1.py").write_bytes(b"s = '\xe9'\n")
+    repo.git("add", "latin1.py")
+    repo.git(
+        "-c",
+        "user.name=t",
+        "-c",
+        "user.email=t@example.invalid",
+        "-c",
+        "commit.gpgsign=false",
+        "commit",
+        "-qm",
+        "l",
+    )
+    latest = repo.resolve("HEAD")
+    names = [*files, "latin1.py", "missing file.py", "empty_dir"]
+    batched, single = Repo(repo.path), Repo(repo.path)
+    batched.preload(latest, names)
+    cached = set(batched._blob_cache)
+    assert {path for _, path in cached} == {*files, "latin1.py"}
+    for path in names:
+        assert batched.show(latest, path) == single.show(latest, path), path
