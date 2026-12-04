@@ -4,6 +4,7 @@
     areview risk gate  --repo owner/name --pr N [--checkout PATH] [--store DB]
     areview risk audit --repo owner/name [--pr N] [--store DB]
     areview risk event --repo owner/name --kind revert|incident|merge [--ref X]
+    areview risk history --records eval/reverts --repo PATH [--repo PATH] --out DIR
 
 `gate` needs a GitHub token in $GITHUB_TOKEN (or --token-env) with checks:write
 and pull_requests:read, and a local clone (--checkout) that has the PR's base
@@ -108,6 +109,25 @@ def cmd_event(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_history(args: argparse.Namespace) -> int:
+    from areview.evaluation import dataset as ds
+    from areview.risk import history
+
+    if args.jobs < 1 or args.controls < 0:
+        raise ValueError("--jobs must be positive and --controls nonnegative")
+    rows, summary = history.replay(
+        ds.load(Path(args.records)),
+        [Path(r) for r in args.repo],
+        _cfg(args),
+        controls_per_revert=args.controls,
+        limit=args.limit,
+        jobs=args.jobs,
+    )
+    history.write(Path(args.out), rows, summary)
+    print(history.markdown(summary))
+    return 1 if summary["hard_block_misses"] else 0
+
+
 def register(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
     p = subparsers.add_parser("risk", help="risk scoring and approval gating (advisory)")
     sub = p.add_subparsers(dest="risk_cmd", required=True)
@@ -138,6 +158,18 @@ def register(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) ->
     sp.add_argument("--token-env", default="GITHUB_TOKEN")
     common(sp)
     sp.set_defaults(func=cmd_gate)
+
+    sp = sub.add_parser(
+        "history", help="replay scoring over reverted and ordinary commits; exit 1 on a miss"
+    )
+    sp.add_argument("--records", required=True, help="harvest-reverts output (.jsonl or dir)")
+    sp.add_argument("--repo", required=True, action="append", help="local clone; repeatable")
+    sp.add_argument("--out", required=True, help="directory for summary.json and history.md")
+    sp.add_argument("--controls", type=float, default=1.0, help="control commits per revert")
+    sp.add_argument("--limit", type=int, help="at most this many reverts per repository")
+    sp.add_argument("--jobs", type=int, default=4)
+    common(sp)
+    sp.set_defaults(func=cmd_history)
 
     sp = sub.add_parser("audit", help="print audit rows for a repo or PR")
     sp.add_argument("--repo", required=True, help="owner/name")
