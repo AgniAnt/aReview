@@ -249,6 +249,7 @@ Changed in revision 2: sharpened `comment` and `diff_fix_suggestion`, and separa
 | `contract-mismatch` | Source | A signature or interface changed and existing callers no longer match |
 | `missing-caller-update` | Proposed | Callee changed intentionally, but one or more call sites were not updated |
 | `unhandled-error-path` | Proposed | A new or changed code path can raise or fail without handling |
+| `logic-error` | Proposed (impl.) | Changed code returns wrong results or raises on valid input. Added after labelling real reverts: most did not fit the other values |
 | `auth-regression` | Proposed | Sign-in or authorisation behaviour broke (from the sign-in flow test) |
 | `checkout-regression` | Proposed | Purchase flow broke (from the purchase flow test) |
 | `security` | Proposed | Security defect such as exposed secrets or permission bypass (ref. G, I) |
