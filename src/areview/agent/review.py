@@ -19,7 +19,7 @@ from typing import Any
 
 from pydantic import ValidationError
 
-from areview.agent import stages
+from areview.agent import dependencies, stages
 from areview.agent.render import candidate_to_bug
 from areview.context import review_md
 from areview.context.tools import RepoTools
@@ -116,6 +116,15 @@ def review(
 
     run = ReviewRun(Complete(BugReport(bugs=[])), impact=report.to_dict())
     pending: list[_Pending] = []
+    try:
+        # git lists lockfiles even when the parsed diff has no Python in them.
+        touched = repo.git("diff", "--name-only", "--no-renames", "-z", report.base, report.head)
+        added = dependencies.new_dependencies(
+            repo, report.base, report.head, [p for p in touched.split("\0") if p]
+        )
+    except (GitError, OSError) as e:
+        return ReviewRun(Incomplete(IncompleteReason.BRANCH_FAILED, f"lockfile check: {e}"))
+    run.ledger += [dependencies.ledger_entry(report.head, dep) for dep in added]
 
     for ext in opts.external_findings:
         if ext.evidence.strip():
@@ -257,6 +266,11 @@ def _agent_branch(
         if run.injection_flags
         else ""
     )
+    new_names = "\n".join(
+        f"{e.bug.changed_file}:{e.bug.changed_lines} {e.symbol}"
+        for e in run.ledger
+        if e.source == "dependencies"
+    )
     analyze_brief = "\n\n".join(
         part
         for part in [
@@ -265,6 +279,10 @@ def _agent_branch(
             if rules
             else "",
             "Selected context:\n" + (context or "(none)"),
+            "New dependency names in lockfiles (check them; adding one is not itself a bug):\n"
+            + wrap("new_dependencies", new_names)
+            if new_names
+            else "",
             *(f"{title}:\n" + wrap(title, text) for title, text in opts.extra_context if text),
             "Already confirmed findings (do not repeat):\n"
             + wrap("confirmed_findings", json.dumps(already, indent=1)),
