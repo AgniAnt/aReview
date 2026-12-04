@@ -14,7 +14,9 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from dataclasses import replace
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 from areview.agent.review import ExternalFinding, ReviewOptions, ReviewRun, review
 from areview.evaluation import dataset as ds
@@ -122,6 +124,17 @@ def cmd_review(args: argparse.Namespace) -> int:
     return 0 if isinstance(run.result, Complete) else EXIT_INCOMPLETE
 
 
+def _flow_findings(rec: ds.DatasetRecord) -> list[ExternalFinding]:
+    """Run the record's own flows (base then head) on the host. Trusted records only."""
+    from areview.tester.cli import run_tester
+
+    with TemporaryDirectory(prefix="areview-eval-flows-") as out:
+        report = run_tester(Path(rec.repo), rec.base_ref, rec.head_ref, Path(out))
+    if report.incomplete:
+        raise RuntimeError(f"{rec.pr_id}: tester incomplete: {report.incomplete}")
+    return report.findings
+
+
 def cmd_eval(args: argparse.Namespace) -> int:
     records = ds.load(Path(args.dataset))
     opts = _review_opts(args)
@@ -129,7 +142,12 @@ def cmd_eval(args: argparse.Namespace) -> int:
 
     def reviewer(rec: ds.DatasetRecord) -> ReviewRun:
         llm = _make_llm(llm_args) if llm_args is not None else None  # fresh budget per review
-        return review(Repo(Path(rec.repo)), rec.base_ref, rec.head_ref, opts, llm)
+        record_opts = replace(
+            opts,
+            pr_description=str(rec.meta.get("pr_description", opts.pr_description)),
+            external_findings=_flow_findings(rec) if args.tester else [],
+        )
+        return review(Repo(Path(rec.repo)), rec.base_ref, rec.head_ref, record_opts, llm)
 
     split = None if args.split == "all" else args.split
     save_dir = Path(args.out) / "runs" if args.out else None
@@ -381,6 +399,11 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--runs", type=int, default=3)
     sp.add_argument("--split", choices=["train", "test", "all"], default="test")
     sp.add_argument("--include-unaudited", action="store_true")
+    sp.add_argument(
+        "--tester",
+        action="store_true",
+        help="also run each record's base-branch flows on this host (trusted repos only)",
+    )
     review_args(sp)
     sp.set_defaults(func=cmd_eval)
 

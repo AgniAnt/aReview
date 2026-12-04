@@ -35,6 +35,20 @@ def _export_tree(repo: Repo, sha: str, dest: Path) -> None:
             raise GitError(f"could not export Git tree {sha}")
 
 
+def run_tester(repo: Path, base: str, head: str, out: Path) -> TesterReport:
+    """Run the base branch's functional flows on a trusted local repository."""
+    args = argparse.Namespace(
+        repo=str(repo),
+        head_checkout=None,
+        base_checkout=None,
+        base=base,
+        head=head,
+        out=str(out),
+        suspected=None,
+    )
+    return _run_report(args)
+
+
 def _run_report(args: argparse.Namespace) -> TesterReport:
     repo = Repo(Path(args.repo or args.head_checkout or "."))
     base, head = repo.resolve(args.base), repo.resolve(args.head)

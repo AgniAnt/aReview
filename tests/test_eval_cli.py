@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import json
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -9,8 +11,9 @@ from areview.agent.review import ReviewOptions, ReviewRun, review
 from areview.cli import main
 from areview.evaluation import dataset as ds
 from areview.evaluation.harness import evaluate, keep_change
-from areview.evaluation.seeds import build_all
+from areview.evaluation.seeds import SEEDS, build_all
 from areview.impact.git import Repo
+from areview.schema.bugs import BugCategory, parse_line_range
 from areview.schema.result import Incomplete, IncompleteReason
 
 
@@ -21,8 +24,8 @@ def det(rec: ds.DatasetRecord) -> ReviewRun:
 def test_deterministic_baseline_on_seeds(seed_records: dict[str, ds.DatasetRecord]) -> None:
     r = evaluate(list(seed_records.values()), det, runs=2, split=None)
     assert r["precision"] == 1.0
-    assert r["recall"] == pytest.approx(0.75)  # misses the model-only seed by design
-    assert r["per_category"]["unhandled-error-path"]["fn"] == 2
+    assert r["recall"] == pytest.approx(0.25)  # 4 of 16 bugs; the rest need a model
+    assert r["per_category"]["unhandled-error-path"]["fn"] == 6
     assert r["stability"] == 1.0
     assert r["incomplete_runs"] == 0
 
@@ -32,7 +35,7 @@ def test_incomplete_runs_count_as_misses(seed_records: dict[str, ds.DatasetRecor
         return ReviewRun(Incomplete(IncompleteReason.MODEL_ERROR))
 
     r = evaluate(list(seed_records.values()), failing, runs=1, split=None)
-    assert r["recall"] == 0.0 and r["incomplete_runs"] == 6
+    assert r["recall"] == 0.0 and r["incomplete_runs"] == len(seed_records)
 
 
 def test_unaudited_records_are_excluded_by_default(
@@ -123,7 +126,7 @@ def test_cli_review_and_eval(tmp_path: Path, capsys: pytest.CaptureFixture[str])
     )
     assert rc == 0
     report = json.loads((tmp_path / "ev" / "report.json").read_text())
-    assert report["records"] == 6
+    assert report["records"] == len(SEEDS)
 
     assert (
         main(
@@ -163,3 +166,37 @@ def test_cli_agent_mode_needs_models(
     )
     assert rc == 2
     assert "AREVIEW_CHEAP_MODEL" in capsys.readouterr().err
+
+
+def test_seeds_cover_every_category_and_point_at_real_head_lines(
+    seed_records: dict[str, ds.DatasetRecord],
+) -> None:
+    planted = [(r, k) for r in seed_records.values() for k in r.known_bugs]
+    from_flows = {BugCategory.AUTH_REGRESSION, BugCategory.CHECKOUT_REGRESSION}
+    assert {k.bug_category for _, k in planted} == {c.value for c in set(BugCategory) - from_flows}
+    for record, known in planted:
+        source = Repo(Path(record.repo)).show(record.head_ref, known.changed_file)
+        assert source is not None, record.pr_id
+        assert parse_line_range(known.changed_lines)[1] <= len(source.splitlines()), record.pr_id
+    assert {r.source for r in seed_records.values()} >= {"synthetic", "refactor", "injection"}
+    assert {r.split for r in seed_records.values()} == {"train", "test"}
+
+
+def test_flow_records_are_scored_only_when_the_tester_runs(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    script = Path(__file__).resolve().parents[1] / "examples" / "flows" / "make_eval_records.py"
+    out = tmp_path / "flows"
+    subprocess.run(
+        [sys.executable, str(script), "--out", str(out)], check=True, capture_output=True
+    )
+    common = ["eval", "--dataset", str(out / "dataset.jsonl"), "--split", "all", "--runs", "1"]
+    reports = []
+    for name, extra in (("without", []), ("with", ["--tester"])):
+        assert main([*common, "--out", str(tmp_path / name), *extra]) == 0
+        reports.append(json.loads((tmp_path / name / "report.json").read_text()))
+    capsys.readouterr()
+    without, with_tester = reports
+    assert without["recall"] == 0.0
+    assert (with_tester["recall"], with_tester["precision"]) == (1.0, 1.0)
+    assert set(with_tester["per_category"]) == {"auth-regression", "checkout-regression"}

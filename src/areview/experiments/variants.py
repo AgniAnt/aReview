@@ -205,6 +205,7 @@ def run_variant(
         raise ValueError(f"{variant.name}: wiki mode needs a context provider")
     tools = context_tools(variant, record) if context_tools else []
     opts = options_for(variant, tools)
+    opts.pr_description = str(record.meta.get("pr_description", ""))
     llm: LLM | None = None
     if variant.mode == "agent":
         if llm_factory is None:

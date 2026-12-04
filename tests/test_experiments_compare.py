@@ -103,10 +103,18 @@ def test_agent_variant_beats_deterministic_baseline(
 def test_seed_set_reverts_when_test_split_does_not_improve(
     seed_records: dict[str, DatasetRecord],
 ) -> None:
-    # On the stock seeds the extra (model-only) bug is in train only, so test recall is flat.
+    # On these seeds the extra (model-only) bug is in train only, so test recall is flat.
+    names = [
+        "contract-added-param",
+        "removed-function-still-called",
+        "method-renamed-keyword",
+        "clean-param-with-default",
+        "clean-callers-updated",
+        "unhandled-env-parse",
+    ]
     a, b = Variant(name="det"), Variant(name="agent", mode="agent")
     result = cmp.compare(
-        list(seed_records.values()),
+        [seed_records[name] for name in names],
         [a, b],
         _reviewers({"det": None, "agent": factory(True)}),
         runs=1,
