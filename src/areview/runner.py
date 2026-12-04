@@ -23,6 +23,7 @@ class RunRequest:
     head: str
     mode: str = "agent"  # "agent" | "deterministic"
     pr_description: str = ""
+    trusted_base: str | None = None  # PR target-branch commit; see ReviewOptions
     prior_posted: frozenset[str] = frozenset()
     max_findings: int = 10
     analyze_effort: str | None = None
@@ -48,6 +49,7 @@ class InProcessRunner:
         opts = ReviewOptions(
             mode=req.mode,
             pr_description=req.pr_description,
+            trusted_base=req.trusted_base,
             prior_posted=req.prior_posted,
             max_findings=req.max_findings,
             analyze_effort=req.analyze_effort,

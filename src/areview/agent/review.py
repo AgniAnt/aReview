@@ -41,6 +41,9 @@ class ReviewOptions:
     max_diff_chars: int = 150_000
     verify_workers: int = 4
     pr_description: str = ""  # untrusted
+    # The PR's target-branch commit. Project rules and the flow map are read from it,
+    # because an incremental round diffs against an earlier PR head. Default: `base`.
+    trusted_base: str | None = None
     prior_posted: frozenset[str] = frozenset()  # finding IDs already posted on this PR (D11)
     # Extension points used by later phases (tester, wiki, tickets, risk-based depth):
     extra_tools: list[ToolSpec] = field(default_factory=list)  # read-only context tools
@@ -225,7 +228,7 @@ def _agent_branch(
         )
     changed = sorted(report.changed_paths())
     run.injection_flags = scan("diff", diff) + scan("pr_description", opts.pr_description)
-    rules = review_md.load(repo, report.base, changed)
+    rules = review_md.load(repo, _trusted_base(repo, report, opts), changed)
     tools = RepoTools(repo, report, extra=list(opts.extra_tools))
 
     impact_summary = json.dumps(
@@ -322,6 +325,10 @@ def _agent_branch(
             p.disposition = Disposition.HELD  # D3: no evidence, no post
         out.append(p)
     return out
+
+
+def _trusted_base(repo: Repo, report: ImpactReport, opts: ReviewOptions) -> str:
+    return repo.resolve(opts.trusted_base) if opts.trusted_base else report.base
 
 
 def _submit(report: ImpactReport, pending: list[_Pending], opts: ReviewOptions) -> list[Bug]:

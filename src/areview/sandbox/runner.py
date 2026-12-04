@@ -281,6 +281,8 @@ def review_argv(
     """Arguments after the `areview` executable."""
     argv = ["review", "--mode", req.mode, "--repo", repo, "--base", req.base, "--head", req.head]
     argv += ["--out", out, "--max-findings", str(req.max_findings)]
+    if req.trusted_base is not None:
+        argv += ["--trusted-base", req.trusted_base]
     if has_prior:
         argv += ["--prior-ledger", f"{in_dir}/prior.json"]
     if has_desc:

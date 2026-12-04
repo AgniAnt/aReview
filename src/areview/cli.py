@@ -111,6 +111,8 @@ def cmd_review(args: argparse.Namespace) -> int:
     repo = Repo(Path(args.repo))
     base, head = repo.resolve(args.base), repo.resolve(args.head)  # bad refs are usage errors
     opts = _review_opts(args)
+    if args.trusted_base:
+        opts.trusted_base = repo.resolve(args.trusted_base)
     llm = _make_llm(args) if opts.mode == "agent" else None
     run = review(repo, base, head, opts, llm)
     if args.out:
@@ -383,6 +385,10 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--repo", default=".")
     sp.add_argument("--base", required=True)
     sp.add_argument("--head", required=True)
+    sp.add_argument(
+        "--trusted-base",
+        help="target-branch ref for review.md and the flow map (default: --base)",
+    )
     sp.add_argument("--pr-description", help="file containing the PR description (untrusted)")
     sp.add_argument("--prior-ledger", help="ledger.json from an earlier round; suppresses re-posts")
     sp.add_argument("--analyze-effort", choices=["low", "medium", "high", "max"])

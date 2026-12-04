@@ -130,6 +130,7 @@ class Worker:
                 head=job.head_sha,
                 mode=self.mode,
                 pr_description=str(job.payload.get("pr_body", "")),
+                trusted_base=job.base_sha,
                 prior_posted=plan.prior_posted,
                 extra={
                     "repo": job.repo,
