@@ -759,7 +759,7 @@ def browser_tester_containers(h: Harness) -> None:
     keep = h.out / "browser-evidence"
     for path in evidence:
         if "head" in path.parts and path.suffix in {".webm", ".png", ".zip", ".log", ".json"}:
-            target = keep / path.parent.parent.name / path.name
+            target = keep / Path(*path.parts[path.parts.index("head") + 1 :])
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(path, target)
     clean = []

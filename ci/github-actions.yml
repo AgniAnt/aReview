@@ -1,0 +1,76 @@
+# NOT ACTIVE YET. GitHub only runs workflows from .github/workflows/, and the token
+# that pushed this branch did not have the `workflow` scope needed to create one there.
+# To enable it:
+#
+#   gh auth refresh -h github.com -s workflow
+#   mkdir -p .github/workflows && git mv ci/github-actions.yml .github/workflows/ci.yml
+#
+# then delete this header, commit, and push.
+
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: "17 3 * * *"
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - run: uv python install 3.12
+      - run: uv sync --extra mcp
+      - run: uv run ruff format --check src tests examples docker
+      - run: uv run ruff check src tests examples docker
+      - run: uv lock --check
+      - run: uv run mypy
+      - run: uv run pytest -q
+      - run: uv run areview dataset make-seeds --out "$RUNNER_TEMP/areview-seeds"
+      - run: uv run areview eval --dataset "$RUNNER_TEMP/areview-seeds" --split all --runs 3
+
+  browser:
+    # Functional sign-in and checkout verification on the example app (plan §8).
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - run: uv python install 3.12
+      - run: uv sync --extra browser
+      - run: uv run playwright install --with-deps chromium
+      - run: uv run pytest -q tests/test_tester_browser.py
+        env:
+          AREVIEW_REQUIRE_BROWSER: "1"
+      - run: uv run python examples/flows/verify_browser.py --out runs/browser
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: browser-verification
+          path: runs/browser
+          retention-days: 14
+
+  container:
+    # Webhook to check run through the real sandbox, proxy, and egress preflight,
+    # against fake GitHub and model services (plan §6). Needs no secrets.
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - run: uv python install 3.12
+      - run: uv sync
+      - run: docker version
+      - run: uv run python docker/integration/check.py --out runs/integration
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: container-integration
+          path: runs/integration
+          retention-days: 14
