@@ -29,7 +29,7 @@ class PricedLLM(ScriptedLLM):
 
 def _analyze(finds: bool) -> Any:
     def run(stage: StageConfig, user: str, tools: list[ToolSpec]) -> dict[str, Any]:
-        hit = finds and "Changed files: config.py" in user
+        hit = finds and '<untrusted source="changed_files">\nconfig.py\n' in user
         return {"candidates": [PORT_BUG] if hit else []}
 
     return run

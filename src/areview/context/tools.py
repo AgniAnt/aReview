@@ -70,7 +70,9 @@ class RepoTools:
         glob = str(args.get("glob") or "*")
         files = [f for f in self.repo.ls_files(self.head) if fnmatch.fnmatch(f, glob)]
         more = f"\n... {len(files) - MAX_LIST} more" if len(files) > MAX_LIST else ""
-        return "\n".join(files[:MAX_LIST]) + more if files else "no files"
+        if not files:
+            return "no files"
+        return wrap(f"files {glob}", "\n".join(files[:MAX_LIST]) + more)
 
     def find_callers(self, args: dict[str, Any]) -> str:
         name = str(args["symbol"])
@@ -79,34 +81,35 @@ class RepoTools:
         if not sites and name not in graph.definitions:
             near = [d for d in graph.definitions if d.endswith("." + name) or d == name]
             hint = f" Did you mean: {', '.join(near[:10])}?" if near else ""
-            return f"no definition or call sites for '{name}'.{hint}"
+            return wrap("callers", f"no definition or call sites for '{name}'.{hint}")
         rows = [cs.to_dict() for cs in sites[:MAX_GREP_RESULTS]]
-        return json.dumps(
-            {
-                "symbol": name,
-                "callers": rows,
-                "total": len(sites),
-                "in_degree": graph.in_degree(name),
-            }
-        )
+        body = {
+            "symbol": name,
+            "callers": rows,
+            "total": len(sites),
+            "in_degree": graph.in_degree(name),
+        }
+        return wrap("callers", json.dumps(body))
 
     def check_binding_tool(self, args: dict[str, Any]) -> str:
+        """The checker's verdict. Names in it come from the repository, so it is wrapped."""
         callee, file, line = str(args["callee"]), str(args["file"]), int(args["line"])
+        return wrap("binding check", json.dumps(self._binding(callee, file, line)))
+
+    def _binding(self, callee: str, file: str, line: int) -> dict[str, str]:
         graph = self.report.graph
         site = next(
             (cs for cs in graph.callers_of(callee) if cs.file == file and cs.line == line), None
         )
         if site is None:
-            return json.dumps(
-                {"status": "unknown", "reason": f"no resolved call to {callee} at {file}:{line}"}
-            )
+            return {"status": "unknown", "reason": f"no resolved call to {callee} at {file}:{line}"}
         d = graph.definitions.get(callee)
         if d is None:
-            return json.dumps({"status": "fails", "reason": f"'{callee}' does not exist at head"})
+            return {"status": "fails", "reason": f"'{callee}' does not exist at head"}
         if not isinstance(d.node, FuncNode):
-            return json.dumps({"status": "unknown", "reason": "callee is not a function"})
+            return {"status": "unknown", "reason": "callee is not a function"}
         res = check_binding(signature_of(d.node), site.args, site.implicit_first, d.decorators)
-        return json.dumps({"status": res.status.value, "reason": res.reason})
+        return {"status": res.status.value, "reason": res.reason}
 
     # --- specs ---------------------------------------------------------------
 

@@ -13,7 +13,7 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
-from openai import OpenAI, OpenAIError
+import openai
 
 from areview import config
 from areview.evaluation.dataset import SPLITS, load
@@ -164,8 +164,8 @@ def cmd_enqueue_crawl(args: argparse.Namespace) -> int:
     return 0
 
 
-def _batch_client() -> OpenAI:
-    return OpenAI(
+def _batch_client() -> openai.OpenAI:
+    return openai.OpenAI(
         base_url=os.environ.get("AREVIEW_BASE_URL"),
         api_key=os.environ.get("AREVIEW_API_KEY"),
         max_retries=0,
@@ -184,7 +184,7 @@ def cmd_batch_submit(args: argparse.Namespace) -> int:
             result = wiki_batch.submit(
                 wiki, client, Repo(args.repo), args.name, args.ref, model, cfg.crawl
             )
-    except OpenAIError as e:
+    except openai.OpenAIError as e:
         raise ValueError(f"could not submit OpenAI wiki batch ({type(e).__name__})") from e
     print(json.dumps(asdict(result)))
     return 0
@@ -195,7 +195,7 @@ def cmd_batch_apply(args: argparse.Namespace) -> int:
     try:
         with _batch_client() as client:
             result = wiki_batch.apply(wiki, client, args.id)
-    except OpenAIError as e:
+    except openai.OpenAIError as e:
         raise ValueError(f"could not fetch OpenAI wiki batch ({type(e).__name__})") from e
     print(json.dumps(asdict(result)))
     return 1 if result.status in ("failed", "expired", "cancelled") else 0

@@ -179,7 +179,7 @@ def _chat(state: ModelState, body: dict[str, Any]) -> tuple[int, dict[str, Any]]
         return 200, _completion(model, content=json.dumps(verdict))
     if "submit_context" in tools:
         asked = any(m["role"] == "tool" for m in messages)
-        changed = re.search(r"^Changed files: ([^,\n]+)", user, re.MULTILINE)
+        changed = re.search(r'<untrusted source="changed_files">\n(.+)\n', user)
         if "wiki_lookup" in tools and changed and not asked:
             args = {"path": changed.group(1).strip(), "symbol": ""}
             return 200, _completion(model, call=("wiki_lookup", args))

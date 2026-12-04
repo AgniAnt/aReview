@@ -240,10 +240,11 @@ def _agent_branch(
     brief = "\n\n".join(
         part
         for part in [
-            f"Changed files: {', '.join(changed) or '(none)'}",
+            "Changed files:\n" + wrap("changed_files", "\n".join(changed) or "(none)"),
             "Pull request description:\n" + wrap("pr_description", opts.pr_description or "(none)"),
             "Diff (base..head):\n" + wrap("diff", diff),
-            "Change-impact analysis (computed by our tooling, trusted):\n" + impact_summary,
+            "Change-impact analysis (computed by our tooling; names and source text in it come "
+            "from the repository):\n" + wrap("impact", impact_summary),
         ]
         if part
     )
