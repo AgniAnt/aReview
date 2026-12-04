@@ -15,6 +15,7 @@ from typing import Any
 
 from areview.impact.diff import FileChange, parse_diff
 from areview.impact.git import GitError, Repo
+from areview.tester import prewarm
 from areview.tester.config import FLOWS_PATH, load_flow_config
 from areview.tester.flows import select_flows, unapproved
 from areview.tester.runner import TesterReport, TesterRunner
@@ -131,6 +132,28 @@ def cmd_flows(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_prewarm(args: argparse.Namespace) -> int:
+    mirror = prewarm.Mirror(args.mirror, tuple(args.allow_host or ()))
+    if args.inputs:
+        if args.repo or args.ref or args.trusted_branch:
+            raise ValueError("use --inputs or --repo/--ref/--trusted-branch, not both")
+        files = prewarm.inputs_from_dir(Path(args.inputs))
+    elif args.repo and args.ref and args.trusted_branch:
+        files = prewarm.inputs_from_commit(Repo(Path(args.repo)), args.ref, args.trusted_branch)
+    else:
+        raise ValueError("give --repo, --ref, and --trusted-branch (or --inputs)")
+    prepared = prewarm.plan(files, mirror)
+    if args.cache_dir:
+        report = {"action": "filled", **prewarm.fill(prepared, mirror, Path(args.cache_dir))}
+    elif args.context:
+        prewarm.write_context(prepared, mirror, Path(args.context), args.base_image)
+        report = {"action": "context", "directory": args.context, **prepared.summary()}
+    else:
+        report = {"action": "checked", **prepared.summary()}
+    print(json.dumps(report, indent=2))
+    return 0
+
+
 def register(subparsers: Any) -> None:
     p = subparsers.add_parser("tester", help="autonomous tester: run user flows base-then-head")
     sub = p.add_subparsers(dest="tester_cmd", required=True)
@@ -154,6 +177,25 @@ def register(subparsers: Any) -> None:
         "--shared-output", action="store_true", help="used by the sandbox: let the worker clean up"
     )
     sp.set_defaults(func=cmd_run)
+
+    sp = sub.add_parser(
+        "prewarm",
+        help="fill the package cache from a pinned mirror, from a merged lockfile only",
+        description="Check a merged commit's lockfiles against a pinned mirror, then fill a "
+        "package cache (--cache-dir) or write a tester image build context (--context). "
+        "With neither, only check. This is the one step that uses the network.",
+    )
+    sp.add_argument("--repo", help="Git repository holding the trusted commit")
+    sp.add_argument("--ref", help="commit whose lockfiles to prewarm")
+    sp.add_argument("--trusted-branch", help="branch that must already contain --ref")
+    sp.add_argument("--inputs", help="directory of manifests and lockfiles (image builds)")
+    sp.add_argument("--mirror", required=True, help="package mirror URL (https)")
+    sp.add_argument("--allow-host", action="append", help="another host lockfiles may name")
+    output = sp.add_mutually_exclusive_group()
+    output.add_argument("--cache-dir", help="fill this empty directory")
+    output.add_argument("--context", help="write a Docker build context here")
+    sp.add_argument("--base-image", default="areview-tester:latest", help="BASE for --context")
+    sp.set_defaults(func=cmd_prewarm)
 
     sp = sub.add_parser("flows", help="list which flows would run and why")
     sp.add_argument("--repo", required=True)

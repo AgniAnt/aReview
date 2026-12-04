@@ -18,6 +18,7 @@ from pathlib import Path
 from types import TracebackType
 
 from areview.tester.config import AppSpec, expand
+from areview.tester.prewarm import PACKAGE_CACHE_ENV, PrewarmError, offline_cache
 
 LOCALHOST = "127.0.0.1"
 # Variables the app and flows may see. Everything else (tokens, API keys) stays out (D6).
@@ -68,20 +69,21 @@ def run_install(spec: AppSpec, checkout: Path, log_path: Path) -> None:
     log_path.parent.mkdir(parents=True, exist_ok=True)
     with log_path.open("wb") as log:
         try:
-            proc = subprocess.Popen(
-                argv,
-                cwd=checkout,
-                env=child_env({}, spec.env_passthrough),
-                stdin=subprocess.DEVNULL,
-                stdout=log,
-                stderr=subprocess.STDOUT,
-                start_new_session=True,
-            )
-            try:
-                returncode = proc.wait(timeout=spec.install_timeout)
-            finally:
-                kill_group(proc)
-        except (OSError, subprocess.TimeoutExpired) as e:
+            with offline_cache(argv, os.environ.get(PACKAGE_CACHE_ENV)) as cache_env:
+                proc = subprocess.Popen(
+                    argv,
+                    cwd=checkout,
+                    env=child_env(cache_env, spec.env_passthrough),
+                    stdin=subprocess.DEVNULL,
+                    stdout=log,
+                    stderr=subprocess.STDOUT,
+                    start_new_session=True,
+                )
+                try:
+                    returncode = proc.wait(timeout=spec.install_timeout)
+                finally:
+                    kill_group(proc)
+        except (OSError, PrewarmError, subprocess.TimeoutExpired) as e:
             raise DevServerError(f"install failed: {e}") from e
     if returncode:
         raise DevServerError(f"install exited {returncode}; see {log_path}")

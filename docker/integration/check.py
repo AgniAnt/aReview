@@ -42,11 +42,13 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 
 from tests import fake_services as fakes  # noqa: E402
+from tests.mirror_fixture import MODULE, static_mirror, uv_lock, wheel  # noqa: E402
 
 REPO = "acme/shop"
 PREFIX = "areview-it"
 IMAGE = f"{PREFIX}-review:latest"
 TESTER_IMAGE = f"{PREFIX}-tester:latest"  # adds Playwright and Chromium
+PREWARMED_IMAGE = f"{PREFIX}-tester-prewarmed:latest"  # adds a cache from a pinned mirror
 UP_NET, REVIEW_NET, WEAK_NET = f"{PREFIX}-up", f"{PREFIX}-review", f"{PREFIX}-weak"
 MODEL_PORT, ADMIN_PORT = 19000, 18781
 OUTSIDE_URL = "https://example.com"
@@ -71,6 +73,14 @@ CANDIDATE = {
     "symbol": "app.pricing.calculate_discount",
     "evidence": "app/pricing.py:2 and the caller at app/pricing.py:6",
 }
+
+HELPER = """import hashlib
+
+
+def login_digest(password: str) -> str:
+    return hashlib.sha256(password.encode()).hexdigest()
+"""
+BROKEN_HELPER = HELPER.replace("password.encode()", "password.strip('w').encode()")
 
 # Runs inside a sandbox container started with the runner's own isolation flags.
 ISOLATION_PROBE = r"""
@@ -172,6 +182,7 @@ class Origin:
         shutil.copyfile(self.work / "flows.browser.toml", self.work / ".areview" / "flows.toml")
         self.browser_base = self._commit("browser flows")
         self._push(f"{self.browser_base}:refs/heads/browser")
+        self.helper_base = self._helper_branch()
 
     def _git(self, *args: str) -> str:
         return sh("git", "-C", str(self.work), *args, env=self.env).stdout.strip()
@@ -187,6 +198,44 @@ class Origin:
     def _push(self, refspec: str) -> None:
         self._git("push", "--quiet", str(self.bare), refspec)
 
+    def _helper_branch(self) -> str:
+        """Sign-in depends on a helper that no flow's path globs cover."""
+        self._git("checkout", "--quiet", "--detach", self.base)
+        auth = (self.work / "app" / "auth.py").read_text()
+        digest = "    given = hashlib.sha256(password.encode()).hexdigest()\n"
+        assert digest in auth
+        auth = auth.replace(digest, "    given = login_digest(password)\n")
+        auth = auth.replace(
+            "import secrets\n", "import secrets\n\nfrom passwords import login_digest\n"
+        )
+        (self.work / "app" / "auth.py").write_text(auth)
+        (self.work / "app" / "passwords.py").write_text(HELPER)
+        sha = self._commit("password helper")
+        self._push(f"{sha}:refs/heads/helper")
+        return sha
+
+    def dependency_branch(self, files: dict[str, str]) -> str:
+        """The example app with one locked dependency, installed before it starts."""
+        self._git("checkout", "--quiet", "--detach", self.base)
+        for name, text in files.items():
+            (self.work / name).write_text(text)
+        server = (self.work / "app" / "server.py").read_text()
+        server = server.replace("import auth\n", f"import {MODULE}  # noqa: F401\nimport auth\n")
+        (self.work / "app" / "server.py").write_text(server)
+        config = self.work / ".areview" / "flows.toml"
+        text = config.read_text()
+        command = 'command = "{python} app/server.py"'
+        assert command in text
+        config.write_text(
+            text.replace(
+                command, 'install = "uv sync --frozen"\ncommand = ".venv/bin/python app/server.py"'
+            )
+        )
+        sha = self._commit("locked dependency")
+        self._push(f"{sha}:refs/heads/locked")
+        self._git("branch", "--force", "locked", sha)
+        return sha
+
     def pull(self, number: int, files: dict[str, str], base: str = "") -> str:
         self._git("checkout", "--quiet", "--detach", base or self.base)
         for path, text in files.items():
@@ -195,8 +244,9 @@ class Origin:
         self._push(f"{head}:refs/pull/{number}/head")
         return head
 
-    def read(self, path: str) -> str:
-        return sh("git", "-C", str(self.work), "show", f"{self.base}:{path}", env=self.env).stdout
+    def read(self, path: str, ref: str = "") -> str:
+        spec = f"{ref or self.base}:{path}"
+        return sh("git", "-C", str(self.work), "show", spec, env=self.env).stdout
 
 
 # --- the app under test ----------------------------------------------------------
@@ -232,7 +282,8 @@ class Harness:
         mode: str = "agent",
         shadow: bool = True,
         network: str = REVIEW_NET,
-        tester: bool = False,
+        tester: bool | str = False,
+        flow_selection: str = "paths",
     ) -> Path:
         lines = [
             "[github]",
@@ -248,7 +299,9 @@ class Harness:
             f'artifacts_dir = "{self.artifacts}"',
         ]
         if tester:
-            lines.append(f'tester_image = "{TESTER_IMAGE}"')
+            image = TESTER_IMAGE if tester is True else tester
+            lines.append(f'tester_image = "{image}"')
+            lines.append(f'flow_selection = "{flow_selection}"')
         lines += [
             "[sandbox]",
             f'image = "{IMAGE}"',
@@ -773,11 +826,138 @@ def browser_tester_containers(h: Harness) -> None:
     )
 
 
+def selector_containers(h: Harness) -> None:
+    """A change no flow's paths cover: missed by path selection, found by the selector."""
+    base = h.origin.helper_base
+    files = {"app/passwords.py": BROKEN_HELPER}
+    control = h.review(
+        14, h.origin.pull(14, files, base), h.config("by-paths", tester=True), base=base
+    )
+    h.report.check(
+        "control: path selection runs no flow for a change in an uncovered helper",
+        control["rc"] == 0 and control["titles"] == ["No bugs found"],
+        control,
+    )
+    seen = len(h.model_log())
+    config = h.config("selector", tester=True, flow_selection="model")
+    head = h.origin.pull(15, {"app/passwords.py": BROKEN_HELPER + "\n# selector\n"}, base)
+    got = h.review(15, head, config, base=base)
+    h.report.check(
+        "model-assisted selection: the approved flow runs and its regression is reported",
+        got["rc"] == 0 and "auth-regression" in json.dumps(got["checks"]) and not got["reviews"],
+        got,
+    )
+    calls = [c["body"] for c in h.model_log()[seen:]]
+    offered = [
+        [t["function"]["name"] for t in c.get("tools") or []]
+        for c in calls
+        if "submit_flow_selection" in json.dumps(c.get("tools") or [])
+    ]
+    h.report.check(
+        "the selector is offered no tool but its closed-list submission",
+        offered == [["submit_flow_selection"]],
+        offered,
+    )
+    records = [
+        json.loads(p.read_text()) for job in h.retained(15) for p in job.glob("tester-flows.json")
+    ]
+    h.report.check(
+        "the retained record says the selector picked the flow",
+        "picked by the model-assisted selector" in json.dumps(records),
+        records,
+    )
+
+
+def prewarmed_tester_containers(h: Harness) -> None:
+    """Lockfile from a pinned mirror, cache baked into an image, install with network none."""
+    served = h.root / "mirror"
+    wheel(served)
+    port = fakes.free_port()
+    index = f"http://127.0.0.1:{port}/simple"
+    with static_mirror(served, port):
+        files = uv_lock(h.root / "lock-project", index, h.root / "lock-cache")
+    base = h.origin.dependency_branch(files)
+    context = h.root / "prewarm-context"
+    sh(
+        *h.areview("tester", "prewarm", "--repo", str(h.origin.work), "--ref", base),
+        *("--trusted-branch", "locked", "--mirror", index),
+        *("--context", str(context), "--base-image", TESTER_IMAGE),
+        env=h.env(),
+    )
+    name = f"{PREFIX}-mirror"
+    # The mirror listens on the build host's loopback only while the image is built.
+    sh(
+        "docker",
+        "run",
+        "-d",
+        "--name",
+        name,
+        "--network",
+        "host",
+        "-v",
+        f"{served}:/srv:ro",
+        IMAGE,
+        "python",
+        "-m",
+        "http.server",
+        str(port),
+        "--bind",
+        "127.0.0.1",
+        "--directory",
+        "/srv",
+    )
+    try:
+        wait_http(index + "/")
+        built = sh(
+            "docker",
+            "build",
+            "--no-cache",
+            "--network",
+            "host",
+            "-t",
+            PREWARMED_IMAGE,
+            str(context),
+            check=False,
+            timeout=600,
+        )
+    finally:
+        sh("docker", "rm", "-f", name, check=False)
+    h.report.check(
+        "tester image builds its cache from the pinned mirror",
+        built.returncode == 0,
+        built.stderr[-1500:],
+    )
+    auth = h.origin.read("app/auth.py", base)
+    broken = auth.replace("return hmac.compare_digest(expected, given)", "return False")
+    cold = h.review(
+        16,
+        h.origin.pull(16, {"app/auth.py": broken}, base),
+        h.config("unwarmed", mode="deterministic", tester=True),
+        base=base,
+    )
+    h.report.check(
+        "control: without the cache the offline install fails and the review is incomplete",
+        cold["rc"] == 3 and cold["titles"] == ["review incomplete: branch_failed"],
+        cold,
+    )
+    warm = h.review(
+        17,
+        h.origin.pull(17, {"app/auth.py": broken + "\n# warm\n"}, base),
+        h.config("prewarmed", mode="deterministic", tester=PREWARMED_IMAGE),
+        base=base,
+    )
+    h.report.check(
+        "prewarmed tester installs with network none and reports the regression",
+        warm["rc"] == 0 and "auth-regression" in json.dumps(warm["checks"]),
+        warm,
+    )
+
+
 # --- docker lifecycle ------------------------------------------------------------
 
 
 def docker_cleanup() -> None:
-    sh("docker", "rm", "-f", f"{PREFIX}-model", f"{PREFIX}-proxy", check=False)
+    sh("docker", "rm", "-f", f"{PREFIX}-model", f"{PREFIX}-proxy", f"{PREFIX}-mirror", check=False)
     sh("docker", "network", "rm", UP_NET, REVIEW_NET, WEAK_NET, check=False)
 
 
@@ -923,6 +1103,8 @@ def run(out: Path, *, local: bool, build: bool = True) -> Report:
                 preflight_refusal,
                 tester_containers,
                 browser_tester_containers,
+                selector_containers,
+                prewarmed_tester_containers,
             ]
         scenarios.append(privilege_summary)
         with world, fakes.serve(fakes.create_github_app(h.github)) as github_url:
