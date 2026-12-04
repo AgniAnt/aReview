@@ -46,7 +46,7 @@ class LedgerEntry(BaseModel):
 
     finding_id: str
     head_sha: str
-    source: str  # "impact" | "analyze"
+    source: str  # "impact" | "analyze" | "profile:<name>" | "tester" | "dependencies"
     bug: Bug
     verdict: Verdict
     verdict_reason: str = ""

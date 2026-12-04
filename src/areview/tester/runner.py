@@ -371,12 +371,12 @@ def _anchor(changes: list[FileChange], globs: list[str]) -> tuple[str, str] | No
 def _observed_anchor(changes: list[FileChange], suspected: list[str]) -> tuple[str, str] | None:
     """Where to attach a regression no changed path covers: a changed file that observed
     behaviour names, else the first changed file with lines at head."""
-    at_head = [c for c in changes if c.path and c.head_lines]
     named = {s.split(":", 1)[0] for s in suspected}
-    for c in [*(c for c in at_head if c.path in named), *at_head]:
-        assert c.path is not None
-        return c.path, format_line_range(*_first_hunk(c.head_lines))
-    return None
+    at_head = [(c.path, c.head_lines) for c in changes if c.path and c.head_lines]
+    if not at_head:
+        return None
+    path, lines = min(at_head, key=lambda item: item[0] not in named)  # stable: first wins
+    return path, format_line_range(*_first_hunk(lines))
 
 
 def _clean(text: str, limit: int = 300) -> str:
