@@ -38,6 +38,7 @@ from areview.context.untrusted import InjectionFlag
 from areview.runner import RunRequest
 from areview.sandbox.proxy import TokenBudget
 from areview.schema.bugs import Bug, BugCategory, BugReport
+from areview.schema.flows import FlowChoice
 from areview.schema.ledger import Disposition, LedgerEntry, Verdict
 from areview.schema.result import Complete, Incomplete, IncompleteReason, ReviewResult
 
@@ -46,6 +47,7 @@ log = logging.getLogger("areview.sandbox.runner")
 EXIT_INCOMPLETE = 3  # areview review: review_incomplete
 OUTPUT_FILES = ("result.json", "ledger.json", "impact.json", "meta.json", "trajectory.json")
 MAX_OUTPUT_BYTES = 64_000_000  # per file; the sandbox output is untrusted
+MAX_FLOW_CHOICES = 50
 
 # Model settings the sandbox may see. Keys and base URLs are deliberately absent.
 MODEL_ENV = (
@@ -167,6 +169,7 @@ def load_run(out_dir: Path) -> ReviewRun:
         context_files = meta.get("context_files") or []
         flags = [InjectionFlag(**f) for f in _list(meta.get("injection_flags") or [], "flags")]
         trajectory = _list(raw["trajectory.json"], "trajectory")
+        selection = _flow_selection(meta.get("flow_selection") or [])
     except (ValidationError, TypeError, ValueError, KeyError) as e:
         raise OutputError(f"invalid output: {e}") from e
     if not isinstance(usage, dict) or not all(isinstance(f, str) for f in context_files):
@@ -179,7 +182,23 @@ def load_run(out_dir: Path) -> ReviewRun:
         usage=usage,
         trajectory_json=json.dumps(trajectory),
         context_files=list(context_files),
+        flow_selection=selection,
     )
+
+
+def _flow_selection(value: Any) -> list[FlowChoice]:
+    """The sandbox's flow requests. The tester still checks each name against the flows
+    the target branch approved; this only bounds their shape and number."""
+    rows = _list(value, "flow_selection")
+    if len(rows) > MAX_FLOW_CHOICES:
+        raise OutputError(f"flow_selection has more than {MAX_FLOW_CHOICES} entries")
+    out = []
+    for row in rows:
+        choice = FlowChoice(**row)
+        if not all(isinstance(v, str) and len(v) <= 500 for v in (choice.name, choice.reason)):
+            raise OutputError("flow_selection entries must be short strings")
+        out.append(choice)
+    return out
 
 
 def _list(value: Any, what: str) -> list[Any]:
@@ -289,6 +308,8 @@ def review_argv(
         argv += ["--pr-description", f"{in_dir}/pr.txt"]
     if req.analyze_effort is not None:
         argv += ["--analyze-effort", req.analyze_effort]
+    if req.select_flows:
+        argv.append("--select-flows")
     for profile in req.profiles:
         argv += ["--profile", profile]
     if req.external_findings:

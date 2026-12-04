@@ -187,6 +187,13 @@ def _chat(state: ModelState, body: dict[str, Any]) -> tuple[int, dict[str, Any]]
     if "submit_candidates" in tools:
         found = [state.candidate] if state.candidate else []
         return 200, _completion(model, call=("submit_candidates", {"candidates": found}))
+    if "submit_flow_selection" in tools:  # asks for every flow in the closed list
+        spec = next(
+            t["function"] for t in body["tools"] if t["function"]["name"] == "submit_flow_selection"
+        )
+        names = spec["parameters"]["properties"]["flows"]["items"]["properties"]["name"]["enum"]
+        picked = [{"name": n, "reason": "scripted selector"} for n in names]
+        return 200, _completion(model, call=("submit_flow_selection", {"flows": picked}))
     if "submit_verdict" in tools:
         verdict = {
             "verdict": "confirmed",

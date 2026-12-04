@@ -28,6 +28,7 @@ class RunRequest:
     max_findings: int = 10
     analyze_effort: str | None = None
     profiles: tuple[str, ...] = ()
+    select_flows: bool = False
     extra: dict[str, Any] = field(default_factory=dict)  # phase-specific (tester results, ...)
     external_findings: tuple[ExternalFinding, ...] = ()
     wiki_snapshot: Path | None = None
@@ -55,6 +56,7 @@ class InProcessRunner:
             max_findings=req.max_findings,
             analyze_effort=req.analyze_effort,
             profiles=req.profiles,
+            select_flows=req.select_flows,
             external_findings=list(req.external_findings),
         )
         if self.options_hook is not None:

@@ -36,6 +36,7 @@ from areview.tester.flows import (
     path_matches,
     run_flow,
     select_flows,
+    unapproved,
 )
 
 
@@ -65,6 +66,7 @@ class TesterReport:
     findings: list[ExternalFinding] = field(default_factory=list)
     incomplete: str | None = None  # set when the tester could not finish (D13)
     logs: dict[str, str] = field(default_factory=dict)
+    ignored_picks: list[str] = field(default_factory=list)  # not approved on base; not run
 
     def outcome(self, flow: str) -> FlowOutcome:
         return next(o for o in self.outcomes if o.flow == flow)
@@ -75,6 +77,7 @@ class TesterReport:
             "outcomes": [o.to_dict() for o in self.outcomes],
             "findings": [finding_to_dict(f) for f in self.findings],
             "logs": self.logs,
+            "ignored_picks": self.ignored_picks,
         }
 
     def to_json(self) -> str:
@@ -103,14 +106,16 @@ class TesterRunner:
         suspected: Sequence[str] = (),
         *,
         flow_checkout: Path | None = None,
+        picked: Sequence[str] = (),
     ) -> TesterReport:
         changes = [_as_change(c) for c in changed_paths]
         paths = [c.display_path for c in changes]
-        selections = select_flows(self.config, paths, list(suspected))
+        selections = select_flows(self.config, paths, list(suspected), picked)
         report = TesterReport(
             outcomes=[
                 FlowOutcome(s.flow.name, s.flow.kind, "not_run", s.reasons) for s in selections
-            ]
+            ],
+            ignored_picks=unapproved(self.config, picked),
         )
         if not selections:
             return report
@@ -123,6 +128,7 @@ class TesterRunner:
                 head_checkout.resolve(),
                 (flow_checkout or base_checkout).resolve(),
                 changes,
+                list(suspected),
             )
         except Exception as e:  # noqa: BLE001 - any crash is "incomplete", never clean (D13)
             report.incomplete = f"tester crashed: {type(e).__name__}: {e}"
@@ -140,6 +146,7 @@ class TesterRunner:
         head_co: Path,
         flow_co: Path,
         changes: list[FileChange],
+        suspected: list[str],
     ) -> None:
         outcomes = {o.flow: o for o in report.outcomes}
         flows = [s.flow for s in selections]
@@ -191,7 +198,7 @@ class TesterRunner:
             if f.kind == "dast":
                 self._judge_dast(report, o, f, base_alerts[f.name], changes)
             else:
-                self._judge_flow(report, o, f, changes)
+                self._judge_flow(report, o, f, changes, suspected)
         self._flag_violations(report)
 
     def _with_server(
@@ -254,7 +261,12 @@ class TesterRunner:
     # -- judging -----------------------------------------------------------------
 
     def _judge_flow(
-        self, report: TesterReport, o: FlowOutcome, f: FlowSpec, changes: list[FileChange]
+        self,
+        report: TesterReport,
+        o: FlowOutcome,
+        f: FlowSpec,
+        changes: list[FileChange],
+        suspected: list[str],
     ) -> None:
         head_runs = [r for r in o.runs if r.side == "head"]
         last = head_runs[-1]
@@ -279,12 +291,19 @@ class TesterRunner:
             )
             return
         anchor = _anchor(changes, f.paths)
+        covered = anchor is not None
+        if anchor is None:
+            # Selected by observed behaviour or the selector, not by a changed path.
+            anchor = _observed_anchor(changes, suspected)
         if anchor is None:
             o.status, o.detail = "regression", "no changed file at head to attach the finding to"
+            report.incomplete = report.incomplete or (
+                f"{f.name} regressed but no changed line can carry the finding"
+            )
             return
         o.status = "regression"
         o.detail = last.failed_step
-        report.findings.append(_flow_finding(f, last, evidence, anchor))
+        report.findings.append(_flow_finding(f, last, evidence, anchor, covered))
 
     def _judge_dast(
         self,
@@ -349,6 +368,17 @@ def _anchor(changes: list[FileChange], globs: list[str]) -> tuple[str, str] | No
     return None
 
 
+def _observed_anchor(changes: list[FileChange], suspected: list[str]) -> tuple[str, str] | None:
+    """Where to attach a regression no changed path covers: a changed file that observed
+    behaviour names, else the first changed file with lines at head."""
+    at_head = [c for c in changes if c.path and c.head_lines]
+    named = {s.split(":", 1)[0] for s in suspected}
+    for c in [*(c for c in at_head if c.path in named), *at_head]:
+        assert c.path is not None
+        return c.path, format_line_range(*_first_hunk(c.head_lines))
+    return None
+
+
 def _clean(text: str, limit: int = 300) -> str:
     """App/flow output is PR-controlled: strip control chars and fences before quoting."""
     text = re.sub(r"[\x00-\x08\x0b-\x1f\x7f]", " ", text).replace("`", "'")
@@ -362,7 +392,7 @@ def _note_diff(lines: list[str]) -> str:
 
 
 def _flow_finding(
-    f: FlowSpec, run: FlowRun, evidence: list[str], anchor: tuple[str, str]
+    f: FlowSpec, run: FlowRun, evidence: list[str], anchor: tuple[str, str], covered: bool
 ) -> ExternalFinding:
     file, lines = anchor
     step = _clean(run.failed_step or run.error or f"exit code {run.returncode}")
@@ -372,7 +402,14 @@ def _flow_finding(
         f"on the first run and on one retry. Failing step: `{step}`. "
         f"Reproduce: start the app from head and run `{_clean(f.command)}` with BASE_URL set to it"
         + (f" (verification skill: `{_clean(f.skill)}`)" if f.skill else "")
-        + f". The change at `{_clean(file)}:{lines}` is the first changed hunk the flow covers.\n\n"
+        + (
+            f". The change at `{_clean(file)}:{lines}` is the first changed hunk the flow covers."
+            if covered
+            else ". No changed line at head falls under this flow's paths. "
+            f"`{_clean(file)}:{lines}` is where the finding is attached, not a diagnosis "
+            "of the cause."
+        )
+        + "\n\n"
         f"Artifacts:\n{listed}\n- `{_clean(run.output_log, 1000)}` (flow output)"
     )
     bug = Bug(

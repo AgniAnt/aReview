@@ -17,6 +17,8 @@ triggers = ["sign-in", "sign in", "login", "session"]
 command = "{python} flows/browser/signin_browser.py"
 bug_category = "auth-regression"
 skill = "skills/signin-flow/SKILL.md"
+description = "A user can sign in with a password and keep a session"
+model_selectable = true
 timeout = 90
 
 [[flow]]
@@ -26,4 +28,6 @@ triggers = ["checkout", "cart", "purchase", "payment"]
 command = "{python} flows/browser/checkout_browser.py"
 bug_category = "checkout-regression"
 skill = "skills/checkout-flow/SKILL.md"
+description = "A signed-in user can fill a cart and check out for the right total"
+model_selectable = true
 timeout = 90

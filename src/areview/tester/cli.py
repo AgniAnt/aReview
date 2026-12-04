@@ -7,6 +7,7 @@ import json
 import subprocess
 import sys
 import tarfile
+from collections.abc import Sequence
 from contextlib import suppress
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -15,7 +16,7 @@ from typing import Any
 from areview.impact.diff import FileChange, parse_diff
 from areview.impact.git import GitError, Repo
 from areview.tester.config import FLOWS_PATH, load_flow_config
-from areview.tester.flows import select_flows
+from areview.tester.flows import select_flows, unapproved
 from areview.tester.runner import TesterReport, TesterRunner
 
 
@@ -35,7 +36,14 @@ def _export_tree(repo: Repo, sha: str, dest: Path) -> None:
             raise GitError(f"could not export Git tree {sha}")
 
 
-def run_tester(repo: Path, base: str, head: str, out: Path) -> TesterReport:
+def run_tester(
+    repo: Path,
+    base: str,
+    head: str,
+    out: Path,
+    suspected: Sequence[str] = (),
+    picked: Sequence[str] = (),
+) -> TesterReport:
     """Run the base branch's functional flows on a trusted local repository."""
     args = argparse.Namespace(
         repo=str(repo),
@@ -44,7 +52,8 @@ def run_tester(repo: Path, base: str, head: str, out: Path) -> TesterReport:
         base=base,
         head=head,
         out=str(out),
-        suspected=None,
+        suspected=list(suspected),
+        model_flow=list(picked),
     )
     return _run_report(args)
 
@@ -58,18 +67,27 @@ def _run_report(args: argparse.Namespace) -> TesterReport:
     cfg = cfg.functional_only()
     changes = parse_diff(repo.diff(base, head))
     suspected = args.suspected or []
-    if not select_flows(cfg, [c.display_path for c in changes], suspected):
-        return TesterReport()
+    picked = args.model_flow or []
+    if not select_flows(cfg, [c.display_path for c in changes], suspected, picked):
+        return TesterReport(ignored_picks=unapproved(cfg, picked))
     runner = TesterRunner(cfg, Path(args.out).resolve())
     if args.base_checkout:
-        return runner.run(Path(args.base_checkout), Path(args.head_checkout), changes, suspected)
+        return runner.run(
+            Path(args.base_checkout),
+            Path(args.head_checkout),
+            changes,
+            suspected,
+            picked=picked,
+        )
     with TemporaryDirectory(prefix="areview-tester-") as scratch:
         root = Path(scratch)
         base_tree, head_tree, flow_tree = root / "base", root / "head", root / "flows"
         _export_tree(repo, base, base_tree)
         _export_tree(repo, head, head_tree)
         _export_tree(repo, base, flow_tree)
-        return runner.run(base_tree, head_tree, changes, suspected, flow_checkout=flow_tree)
+        return runner.run(
+            base_tree, head_tree, changes, suspected, flow_checkout=flow_tree, picked=picked
+        )
 
 
 def _share_output(out: Path) -> None:
@@ -108,7 +126,7 @@ def cmd_flows(args: argparse.Namespace) -> int:
         print(json.dumps({"note": f"no {FLOWS_PATH} on base {args.base}", "flows": []}))
         return 0
     paths = [c.display_path for c in _changes(repo, args.base, args.head)]
-    sel = select_flows(cfg.functional_only(), paths, args.suspected or [])
+    sel = select_flows(cfg.functional_only(), paths, args.suspected or [], args.model_flow or [])
     print(json.dumps({"changed_paths": paths, "flows": [s.to_dict() for s in sel]}, indent=2))
     return 0
 
@@ -126,6 +144,11 @@ def register(subparsers: Any) -> None:
     sp.add_argument(
         "--suspected", action="append", help="suspected behaviour from Analyze bugs (repeatable)"
     )
+    sp.add_argument(
+        "--model-flow",
+        action="append",
+        help="flow asked for by the selector; runs only if model_selectable on base (repeatable)",
+    )
     sp.add_argument("--out", default="tester-out", help="artifact directory")
     sp.add_argument(
         "--shared-output", action="store_true", help="used by the sandbox: let the worker clean up"
@@ -137,4 +160,5 @@ def register(subparsers: Any) -> None:
     sp.add_argument("--base", required=True)
     sp.add_argument("--head", required=True)
     sp.add_argument("--suspected", action="append")
+    sp.add_argument("--model-flow", action="append")
     sp.set_defaults(func=cmd_flows)

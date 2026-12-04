@@ -12,8 +12,9 @@ Any failure of a decision-critical branch yields `Incomplete`, never
 from __future__ import annotations
 
 import json
+from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -29,6 +30,7 @@ from areview.impact.pipeline import ImpactReport, run_impact
 from areview.impact.pyast import innermost
 from areview.llm.base import LLM, BudgetExceeded, LLMError, LLMRefusal, LLMTruncated, ToolSpec
 from areview.schema.bugs import Bug, BugCategory, BugReport, ranges_overlap
+from areview.schema.flows import FlowChoice
 from areview.schema.ledger import Disposition, LedgerEntry, Verdict, finding_id
 from areview.schema.result import Complete, Incomplete, IncompleteReason, ReviewResult
 
@@ -51,6 +53,7 @@ class ReviewOptions:
     external_findings: list[ExternalFinding] = field(default_factory=list)  # already verified
     analyze_effort: str | None = None  # override analyze/verify effort (e.g. "max" for High band)
     profiles: tuple[str, ...] = ()  # optional specialised passes (agent mode); see agent.profiles
+    select_flows: bool = False  # agent mode: ask which approved flows to run; see agent.flow_select
 
 
 @dataclass(frozen=True)
@@ -73,6 +76,7 @@ class ReviewRun:
     usage: dict[str, Any] = field(default_factory=dict)
     trajectory_json: str = "[]"
     context_files: list[str] = field(default_factory=list)
+    flow_selection: list[FlowChoice] = field(default_factory=list)
 
     def save(self, out_dir: Path) -> None:
         out_dir.mkdir(parents=True, exist_ok=True)
@@ -88,6 +92,7 @@ class ReviewRun:
                     "usage": self.usage,
                     "context_files": self.context_files,
                     "injection_flags": [f.__dict__ for f in self.injection_flags],
+                    "flow_selection": [c.__dict__ for c in self.flow_selection],
                 },
                 indent=2,
             )
@@ -121,6 +126,8 @@ def review(
     selected = profiles.resolve(opts.profiles)  # unknown names are configuration errors
     if selected and opts.mode != "agent":
         raise ValueError("review profiles need agent mode")
+    if opts.select_flows and opts.mode != "agent":
+        raise ValueError("model-assisted flow selection needs agent mode")
 
     run = ReviewRun(Complete(BugReport(bugs=[])), impact=report.to_dict())
     pending: list[_Pending] = []
@@ -167,6 +174,8 @@ def review(
             raise ValueError("agent mode needs an LLM")
         try:
             pending += _agent_branch(repo, report, opts, selected, llm, run, pending)
+            if opts.select_flows:
+                run.flow_selection = _select_flows(repo, report, opts, llm, run, pending)
         except BudgetExceeded as e:
             return _finish_incomplete(run, llm, IncompleteReason.BUDGET_REACHED, str(e))
         except LLMRefusal as e:
@@ -183,22 +192,9 @@ def review(
     elif opts.mode != "deterministic":
         raise ValueError(f"unknown mode {opts.mode!r}")
 
-    bugs = _submit(report, pending, opts)
+    bugs = _submit(report.changed_paths(), pending, opts.prior_posted, opts.max_findings)
     run.result = Complete(BugReport(bugs=bugs))
-    run.ledger += [
-        LedgerEntry(
-            finding_id=finding_id(p.bug.changed_file, p.symbol, p.bug.bug_category.value),
-            head_sha=report.head,
-            source=p.source,
-            bug=p.bug,
-            verdict=p.verdict,
-            verdict_reason=p.verdict_reason,
-            evidence=p.evidence,
-            disposition=p.disposition,
-            symbol=p.symbol,
-        )
-        for p in pending
-    ]
+    run.ledger += [_entry(report.head, p) for p in pending]
     if llm is not None:
         run.usage = llm.usage_summary()
         run.trajectory_json = llm.trajectory.to_json()
@@ -346,13 +342,80 @@ def _agent_branch(
     return out
 
 
+def attach_external(
+    run: ReviewRun,
+    findings: Sequence[ExternalFinding],
+    *,
+    changed: set[str],
+    head: str,
+    prior_posted: frozenset[str],
+    max_findings: int,
+) -> ReviewRun:
+    """Add findings verified after the review, such as flows that ran because Analyze
+    asked for them. Submit's rules are applied again; these findings come first in
+    dedup and the cap, as they do when the tester runs before the review, because
+    they carry runtime evidence. An incomplete review stays incomplete (D13)."""
+    external = [
+        _Pending(f.source, f.bug, f.symbol, Verdict.CONFIRMED, f.source, f.evidence)
+        for f in findings
+        if f.evidence.strip()
+    ]
+    if not isinstance(run.result, Complete) or not external:
+        return run
+    resubmitted = (Disposition.POSTED, Disposition.DROPPED_CAP)
+    again = [
+        _Pending(e.source, e.bug, e.symbol, e.verdict, e.verdict_reason, e.evidence)
+        for e in run.ledger
+        if e.disposition in resubmitted
+    ]
+    pending = external + again
+    bugs = _submit(changed, pending, prior_posted, max_findings)
+    ledger = [e for e in run.ledger if e.disposition not in resubmitted]
+    return replace(
+        run,
+        result=Complete(BugReport(bugs=bugs)),
+        ledger=ledger + [_entry(head, p) for p in pending],
+    )
+
+
+def _entry(head: str, p: _Pending) -> LedgerEntry:
+    return LedgerEntry(
+        finding_id=finding_id(p.bug.changed_file, p.symbol, p.bug.bug_category.value),
+        head_sha=head,
+        source=p.source,
+        bug=p.bug,
+        verdict=p.verdict,
+        verdict_reason=p.verdict_reason,
+        evidence=p.evidence,
+        disposition=p.disposition,
+        symbol=p.symbol,
+    )
+
+
+def _select_flows(
+    repo: Repo,
+    report: ImpactReport,
+    opts: ReviewOptions,
+    llm: LLM,
+    run: ReviewRun,
+    pending: list[_Pending],
+) -> list[FlowChoice]:
+    from areview.agent import flow_select  # imports the tester, which imports this module
+
+    flows = flow_select.approved(repo, _trusted_base(repo, report, opts))
+    observed = flow_select.observations(run.ledger + [_entry(report.head, p) for p in pending])
+    paths = sorted(f.display_path for f in report.files)
+    return flow_select.select(llm, flows, paths, observed)
+
+
 def _trusted_base(repo: Repo, report: ImpactReport, opts: ReviewOptions) -> str:
     return repo.resolve(opts.trusted_base) if opts.trusted_base else report.base
 
 
-def _submit(report: ImpactReport, pending: list[_Pending], opts: ReviewOptions) -> list[Bug]:
+def _submit(
+    changed: set[str], pending: list[_Pending], prior_posted: frozenset[str], max_findings: int
+) -> list[Bug]:
     """Validate, dedupe, suppress re-posts, and cap (spec §2.2 step 5, D4, D11)."""
-    changed = report.changed_paths()
     posted: list[_Pending] = []
     for p in pending:
         if p.disposition is not Disposition.POSTED:
@@ -361,7 +424,7 @@ def _submit(report: ImpactReport, pending: list[_Pending], opts: ReviewOptions) 
             p.disposition = Disposition.DROPPED_OUTSIDE_DIFF
             continue
         fid = finding_id(p.bug.changed_file, p.symbol, p.bug.bug_category.value)
-        if fid in opts.prior_posted:
+        if fid in prior_posted:
             p.disposition = Disposition.DROPPED_DUPLICATE
             continue
         dup = any(
@@ -373,7 +436,7 @@ def _submit(report: ImpactReport, pending: list[_Pending], opts: ReviewOptions) 
         if dup:
             p.disposition = Disposition.DROPPED_DUPLICATE
             continue
-        if len(posted) >= opts.max_findings:
+        if len(posted) >= max_findings:
             p.disposition = Disposition.DROPPED_CAP
             continue
         posted.append(p)

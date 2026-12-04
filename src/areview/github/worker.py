@@ -25,14 +25,19 @@ from areview.risk.bands import assess
 from areview.risk.factors import VerificationEvidence
 from areview.risk.gate import StaleAssessment, run_gate
 from areview.runner import ReviewRunner, RunRequest
-from areview.sandbox.tester import FunctionalSandbox
+from areview.sandbox.tester import FunctionalTester
 from areview.schema.result import Incomplete, IncompleteReason
 from areview.store import Job, Store
+from areview.tester.after_review import verify_after_review
 from areview.wiki import WikiConfig
 
 log = logging.getLogger(__name__)
 
 RequestHook = Callable[[Job, RunRequest], RunRequest]
+# "paths": flows chosen by changed paths run before the review. "analysis": the review
+# runs first and what it observed also selects flows. "model": the same, plus the
+# model-assisted selector may add flows the target branch approved for it.
+FLOW_SELECTION = ("paths", "analysis", "model")
 
 
 @dataclass
@@ -55,9 +60,10 @@ class Worker:
         *,
         risk: RiskConfig | None = None,
         wiki: WikiConfig | None = None,
-        tester: FunctionalSandbox | None = None,
+        tester: FunctionalTester | None = None,
         artifacts_dir: Path | None = None,
         profiles: tuple[str, ...] = (),
+        flow_selection: str = "paths",
     ) -> None:
         self.store = store
         self.github_factory = github_factory
@@ -73,6 +79,13 @@ class Worker:
         self.profiles = profiles
         if tester is not None and artifacts_dir is None:
             raise ValueError("functional tester requires a private artifact directory")
+        if flow_selection not in FLOW_SELECTION:
+            raise ValueError(f"flow selection must be one of {FLOW_SELECTION}")
+        if flow_selection != "paths" and tester is None:
+            raise ValueError(f"flow selection {flow_selection!r} needs the functional tester")
+        if flow_selection == "model" and mode != "agent":
+            raise ValueError("model-assisted flow selection needs agent mode")
+        self.flow_selection = flow_selection
 
     def run_once(self) -> JobOutcome | None:
         job = self.store.claim(("review", "risk") if self.risk is not None else ("review",))
@@ -148,20 +161,10 @@ class Worker:
             if self.make_runner_request is not None:
                 req = self.make_runner_request(job, req)
             retained = self._artifact_directory(job)
-            tested = (
-                self.tester.run(path, job.base_sha, job.head_sha, retained)
-                if (self.tester is not None and retained is not None)
-                else None
-            )
-            effort = self._gate(job, repo, gh, tested.evidence if tested else None)
-            if effort is not None:
-                req = replace(req, analyze_effort=effort)
-            if tested is not None:
-                req = replace(req, external_findings=(*req.external_findings, *tested.findings))
-            if tested is not None and tested.incomplete:
-                run = ReviewRun(Incomplete(IncompleteReason.BRANCH_FAILED, tested.incomplete))
+            if self.flow_selection == "paths" or self.tester is None or retained is None:
+                run = self._test_then_review(gh, repo, job, req, path, retained)
             else:
-                run = self._review(gh, repo, job, req)
+                run = self._review_then_test(gh, repo, job, req, path, retained, self.tester)
             if retained is not None:
                 run.save(retained)
             outcome = poster.post(
@@ -190,6 +193,66 @@ class Worker:
                     self.checkout.release(path)
                 except Exception:  # noqa: BLE001
                     log.exception("could not release checkout %s", path)
+
+    def _test_then_review(
+        self,
+        gh: GitHub,
+        repo: Repo,
+        job: Job,
+        req: RunRequest,
+        path: Path,
+        retained: Path | None,
+    ) -> ReviewRun:
+        """Flows chosen by changed paths run first; their findings enter the review."""
+        tested = (
+            self.tester.run(path, job.base_sha, job.head_sha, retained)
+            if (self.tester is not None and retained is not None)
+            else None
+        )
+        effort = self._gate(job, repo, gh, tested.evidence if tested else None)
+        if effort is not None:
+            req = replace(req, analyze_effort=effort)
+        if tested is not None:
+            req = replace(req, external_findings=(*req.external_findings, *tested.findings))
+        if tested is not None and tested.incomplete:
+            return ReviewRun(Incomplete(IncompleteReason.BRANCH_FAILED, tested.incomplete))
+        return self._review(gh, repo, job, req)
+
+    def _review_then_test(
+        self,
+        gh: GitHub,
+        repo: Repo,
+        job: Job,
+        req: RunRequest,
+        path: Path,
+        retained: Path,
+        tester: FunctionalTester,
+    ) -> ReviewRun:
+        """Review first, so observed behaviour and the selector can add approved flows.
+        The risk check is published without test evidence for the review's effort
+        level, then updated with the evidence once the flows have run."""
+        effort = self._gate(job, repo, gh)
+        if effort is not None:
+            req = replace(req, analyze_effort=effort)
+        req = replace(req, select_flows=self.flow_selection == "model")
+        run, tested = verify_after_review(
+            self._review(gh, repo, job, req),
+            repo,
+            req.base,
+            req.head,
+            lambda observed, picked: tester.run(
+                path,
+                job.base_sha,
+                job.head_sha,
+                retained,
+                suspected=observed,
+                picked=picked,
+            ),
+            prior_posted=req.prior_posted,
+            max_findings=req.max_findings,
+        )
+        self._gate(job, repo, gh, tested.evidence)
+        return run
 
     def _gate(
         self, job: Job, repo: Repo, gh: GitHub, evidence: VerificationEvidence | None = None

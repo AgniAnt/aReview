@@ -17,6 +17,8 @@ test it. Example (see `examples/flows/flows.toml`):
     command = "{python} flows/signin_flow.py" # gets BASE_URL and ARTIFACT_DIR
     bug_category = "auth-regression"
     skill = "skills/signin-flow/SKILL.md"
+    description = "A user can sign in and keep a session"
+    model_selectable = true                 # the flow selector may ask for it
 
 Placeholders in commands: `{python}`, `{port}`, `{base_url}`, `{artifact_dir}`.
 """
@@ -34,6 +36,11 @@ from areview.impact.git import Repo
 from areview.schema.bugs import BugCategory
 
 FLOWS_PATH = ".areview/flows.toml"
+# Categories a flow may report if a model is allowed to ask for it. Scanners and
+# security probes are not among them.
+SELECTABLE_CATEGORIES = frozenset(
+    {BugCategory.AUTH_REGRESSION, BugCategory.CHECKOUT_REGRESSION, BugCategory.LOGIC_ERROR}
+)
 
 
 class FlowConfigError(ValueError):
@@ -70,6 +77,10 @@ class FlowSpec(BaseModel):
     command: str = Field(min_length=1)
     bug_category: BugCategory = BugCategory.LOGIC_ERROR
     skill: str = ""  # SKILL.md hub (D10), passed to the flow as AREVIEW_SKILL
+    description: str = ""  # what the flow verifies, in one line
+    # Approval, given on the target branch, for the model-assisted selector to ask for
+    # this flow when the changed paths alone would not run it (areview.agent.flow_select).
+    model_selectable: bool = False
     timeout: float = Field(default=120.0, gt=0)
 
     # kind = "dast": a scanner command that writes a JSON report into ARTIFACT_DIR.
@@ -85,6 +96,18 @@ class FlowSpec(BaseModel):
     def _dast_fields(self) -> FlowSpec:
         if self.kind == "dast" and not (self.report and self.alerts):
             raise ValueError(f"dast flow {self.name!r} needs `report` and `alerts`")
+        return self
+
+    @model_validator(mode="after")
+    def _selectable_fields(self) -> FlowSpec:
+        if self.model_selectable and not (
+            self.kind == "flow" and self.skill and self.bug_category in SELECTABLE_CATEGORIES
+        ):
+            allowed = ", ".join(sorted(c.value for c in SELECTABLE_CATEGORIES))
+            raise ValueError(
+                f"model_selectable flow {self.name!r} must be a functional flow with a "
+                f"`skill` document and a bug_category in: {allowed}"
+            )
         return self
 
 

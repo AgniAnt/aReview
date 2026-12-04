@@ -7,10 +7,12 @@ import shutil
 import subprocess
 import tempfile
 import uuid
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
-from typing import Any
+from typing import Any, Protocol
 
+from areview.agent.flow_select import MAX_OBSERVATIONS, one_line
 from areview.agent.review import ExternalFinding
 from areview.risk.factors import VerificationEvidence
 from areview.sandbox.runner import ContainerRunner, SandboxConfig, _run_dirs
@@ -19,6 +21,7 @@ from areview.schema.bugs import Bug, BugCategory
 MAX_REPORT_BYTES = 1_000_000
 MAX_ARTIFACT_BYTES = 100_000_000
 MAX_FINDINGS = 20
+MAX_PICKS = 20
 TESTER_OUTPUT = PurePosixPath("/out/tester")
 FUNCTIONAL_CATEGORIES = {
     BugCategory.AUTH_REGRESSION,
@@ -34,11 +37,35 @@ class FunctionalResult:
     incomplete: str | None = None
 
 
+class FunctionalTester(Protocol):
+    def run(
+        self,
+        checkout: Path,
+        base: str,
+        head: str,
+        retain: Path,
+        *,
+        suspected: Sequence[str] = (),
+        picked: Sequence[str] = (),
+    ) -> FunctionalResult: ...
+
+
 class FunctionalSandbox:
     def __init__(self, config: SandboxConfig) -> None:
         self.container = ContainerRunner(config)
 
-    def run(self, checkout: Path, base: str, head: str, retain: Path) -> FunctionalResult:
+    def run(
+        self,
+        checkout: Path,
+        base: str,
+        head: str,
+        retain: Path,
+        *,
+        suspected: Sequence[str] = (),
+        picked: Sequence[str] = (),
+    ) -> FunctionalResult:
+        """`suspected` and `picked` come from the review sandbox, so they are untrusted.
+        The tester only uses them to choose among flows the target branch defines."""
         name = f"areview-tester-{uuid.uuid4().hex[:16]}"
         try:
             with tempfile.TemporaryDirectory(prefix="areview-tester-") as tmp:
@@ -60,6 +87,9 @@ class FunctionalSandbox:
                     str(TESTER_OUTPUT),
                     "--shared-output",
                 ]
+                # `=` keeps a value that starts with "-" from being read as an option.
+                argv += [f"--suspected={one_line(s)}" for s in suspected[:MAX_OBSERVATIONS]]
+                argv += [f"--model-flow={one_line(p)}" for p in picked[:MAX_PICKS]]
                 proc = subprocess.run(
                     argv,
                     env=self.container.cli_env({}),
@@ -87,6 +117,14 @@ class FunctionalSandbox:
             return _incomplete(f"tester output was unusable: {type(exc).__name__}")
 
 
+def _record_selection(report: dict[str, Any], outcomes: list[Any], retain: Path) -> None:
+    """Keep which flows ran and why, next to the evidence."""
+    rows = [{k: o.get(k) for k in ("flow", "status", "reasons", "detail")} for o in outcomes]
+    record = {"flows": rows, "ignored_picks": report.get("ignored_picks") or []}
+    retain.mkdir(parents=True, exist_ok=True)
+    (retain / "tester-flows.json").write_text(json.dumps(record, indent=2) + "\n")
+
+
 def _incomplete(detail: str) -> FunctionalResult:
     return FunctionalResult((), VerificationEvidence(ran=False, incomplete=True), detail)
 
@@ -98,6 +136,7 @@ def _collect(report: dict[str, Any], output: Path, retain: Path) -> FunctionalRe
         raise ValueError("invalid functional tester report")
     if any(not isinstance(outcome, dict) for outcome in outcomes):
         raise ValueError("invalid functional tester outcomes")
+    _record_selection(report, outcomes, retain)
 
     findings = []
     copied: set[Path] = set()

@@ -19,6 +19,7 @@ import re
 import subprocess
 import tempfile
 import time
+from collections.abc import Sequence
 from dataclasses import asdict, dataclass, field
 from fnmatch import fnmatchcase
 from pathlib import Path
@@ -72,8 +73,13 @@ def _suspect_reason(flow: FlowSpec, text: str) -> str | None:
 
 
 def select_flows(
-    cfg: FlowConfig, changed_paths: list[str], suspected: list[str]
+    cfg: FlowConfig,
+    changed_paths: list[str],
+    suspected: list[str],
+    picked: Sequence[str] = (),
 ) -> list[Selection]:
+    """Flows to run, in config order. `picked` names flows the model-assisted selector
+    asked for; it can only add flows marked `model_selectable`, never remove one."""
     out: list[Selection] = []
     for flow in cfg.flow:
         reasons = []
@@ -83,9 +89,17 @@ def select_flows(
         for s in suspected:
             if r := _suspect_reason(flow, s):
                 reasons.append(r)
+        if flow.model_selectable and flow.name in picked:
+            reasons.append("picked by the model-assisted selector")
         if reasons:
             out.append(Selection(flow, reasons))
     return out
+
+
+def unapproved(cfg: FlowConfig, picked: Sequence[str]) -> list[str]:
+    """Picks that name no flow approved for model selection; they are not run."""
+    allowed = {f.name for f in cfg.flow if f.model_selectable}
+    return sorted(set(picked) - allowed)
 
 
 @dataclass

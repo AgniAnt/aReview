@@ -14,6 +14,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from collections.abc import Sequence
 from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -28,6 +29,9 @@ from areview.llm.base import ToolSpec, strict_object
 from areview.schema.bugs import Bug
 from areview.schema.ledger import Disposition, LedgerEntry
 from areview.schema.result import Complete
+from areview.tester.after_review import verify_after_review
+from areview.tester.cli import run_tester
+from areview.tester.runner import TesterReport
 
 EXIT_INCOMPLETE = 3
 
@@ -74,6 +78,7 @@ def _review_opts(args: argparse.Namespace) -> ReviewOptions:
         prior_posted=prior,
         analyze_effort=getattr(args, "analyze_effort", None),
         profiles=tuple(args.profile or ()),
+        select_flows=getattr(args, "select_flows", False),
     )
     if getattr(args, "external_findings", None):
         values = json.loads(Path(args.external_findings).read_text())
@@ -128,12 +133,16 @@ def cmd_review(args: argparse.Namespace) -> int:
     return 0 if isinstance(run.result, Complete) else EXIT_INCOMPLETE
 
 
-def _flow_findings(rec: ds.DatasetRecord) -> list[ExternalFinding]:
+def _run_flows(
+    rec: ds.DatasetRecord, observed: Sequence[str] = (), picked: Sequence[str] = ()
+) -> TesterReport:
     """Run the record's own flows (base then head) on the host. Trusted records only."""
-    from areview.tester.cli import run_tester
-
     with TemporaryDirectory(prefix="areview-eval-flows-") as out:
-        report = run_tester(Path(rec.repo), rec.base_ref, rec.head_ref, Path(out))
+        return run_tester(Path(rec.repo), rec.base_ref, rec.head_ref, Path(out), observed, picked)
+
+
+def _flow_findings(rec: ds.DatasetRecord) -> list[ExternalFinding]:
+    report = _run_flows(rec)
     if report.incomplete:
         raise RuntimeError(f"{rec.pr_id}: tester incomplete: {report.incomplete}")
     return report.findings
@@ -144,14 +153,35 @@ def cmd_eval(args: argparse.Namespace) -> int:
     opts = _review_opts(args)
     llm_args = args if opts.mode == "agent" else None
 
+    selection = args.flow_selection
+    if selection != "paths" and not args.tester:
+        raise ValueError("--flow-selection needs --tester")
+    if selection == "model" and opts.mode != "agent":
+        raise ValueError("--flow-selection model needs --mode agent")
+
     def reviewer(rec: ds.DatasetRecord) -> ReviewRun:
         llm = _make_llm(llm_args) if llm_args is not None else None  # fresh budget per review
         record_opts = replace(
             opts,
             pr_description=str(rec.meta.get("pr_description", opts.pr_description)),
-            external_findings=_flow_findings(rec) if args.tester else [],
+            external_findings=_flow_findings(rec) if args.tester and selection == "paths" else [],
+            select_flows=selection == "model",
         )
-        return review(Repo(Path(rec.repo)), rec.base_ref, rec.head_ref, record_opts, llm)
+        repo = Repo(Path(rec.repo))
+        run = review(repo, rec.base_ref, rec.head_ref, record_opts, llm)
+        if selection == "paths":
+            return run
+        run, tested = verify_after_review(
+            run,
+            repo,
+            rec.base_ref,
+            rec.head_ref,
+            lambda observed, picked: _run_flows(rec, observed, picked),
+            max_findings=record_opts.max_findings,
+        )
+        if tested.incomplete:
+            raise RuntimeError(f"{rec.pr_id}: tester incomplete: {tested.incomplete}")
+        return run
 
     split = None if args.split == "all" else args.split
     save_dir = Path(args.out) / "runs" if args.out else None
@@ -400,6 +430,11 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--pr-description", help="file containing the PR description (untrusted)")
     sp.add_argument("--prior-ledger", help="ledger.json from an earlier round; suppresses re-posts")
     sp.add_argument("--analyze-effort", choices=["low", "medium", "high", "max"])
+    sp.add_argument(
+        "--select-flows",
+        action="store_true",
+        help="agent mode: record which approved flows the model asks the tester to run",
+    )
     sp.add_argument("--external-findings", help=argparse.SUPPRESS)
     sp.add_argument("--wiki-snapshot", help=argparse.SUPPRESS)
     sp.add_argument("--wiki-repo", help="repository name for local wiki lookups")
@@ -417,6 +452,13 @@ def build_parser() -> argparse.ArgumentParser:
         "--tester",
         action="store_true",
         help="also run each record's base-branch flows on this host (trusted repos only)",
+    )
+    sp.add_argument(
+        "--flow-selection",
+        choices=["paths", "analysis", "model"],
+        default="paths",
+        help="with --tester: choose flows by changed paths (before review), or after review "
+        "from observed behaviour, optionally with the model-assisted selector",
     )
     review_args(sp)
     sp.set_defaults(func=cmd_eval)

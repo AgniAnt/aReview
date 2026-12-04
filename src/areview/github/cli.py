@@ -39,6 +39,7 @@ from areview import config
 from areview.agent.profiles import resolve as resolve_profiles
 from areview.github.client import API, AppAuth, GitHub, HttpGitHub, require_secure_url
 from areview.github.poster import Poster, commentable_ranges, plan_comments, render_body
+from areview.github.worker import FLOW_SELECTION
 from areview.impact.git import Repo
 from areview.llm.base import LLM
 from areview.runner import InProcessRunner, RunRequest
@@ -62,6 +63,7 @@ class GitHubConfig:
     check_name: str = "areview"
     artifacts_dir: str | None = None
     tester_image: str | None = None
+    flow_selection: str = "paths"  # "paths" | "analysis" | "model"; see github.worker
     api_url: str = API
     clone_url: str = "https://github.com/{repo}.git"
 
@@ -73,6 +75,12 @@ def load_config(path: str | None) -> GitHubConfig:
         raise ValueError(f"[github] mode must be agent or deterministic, not {gh.mode!r}")
     if resolve_profiles(gh.profiles) and gh.mode != "agent":
         raise ValueError('[github] profiles need mode = "agent"')
+    if gh.flow_selection not in FLOW_SELECTION:
+        raise ValueError(f"[github] flow_selection must be one of {FLOW_SELECTION}")
+    if gh.flow_selection != "paths" and not gh.tester_image:
+        raise ValueError(f"[github] flow_selection {gh.flow_selection!r} needs a tester_image")
+    if gh.flow_selection == "model" and gh.mode != "agent":
+        raise ValueError('[github] flow_selection "model" needs mode = "agent"')
     gh.api_url = require_secure_url(gh.api_url, "[github] api_url")
     if "{repo}" not in gh.clone_url:
         raise ValueError("[github] clone_url must contain {repo}")
@@ -191,6 +199,7 @@ def cmd_worker(args: argparse.Namespace) -> int:
         ),
         mode=gh.mode,
         profiles=tuple(gh.profiles),
+        flow_selection=gh.flow_selection,
         risk=risk_cfg,
         wiki=wiki_cfg,
         tester=FunctionalSandbox(replace(sb, image=gh.tester_image)) if gh.tester_image else None,
