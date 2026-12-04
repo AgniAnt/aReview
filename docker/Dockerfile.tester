@@ -1,0 +1,20 @@
+# Tester image for browser flows (plan §8): the review image plus Playwright and a
+# headless Chromium from the locked `browser` extra.
+#
+# Build from the repo root, after the review image:
+#   docker build -f docker/Dockerfile.tester -t areview-tester:latest .
+#
+# Set `[github].tester_image` to it. It runs with the same isolation as a review and
+# network `none`; raise `[sandbox].pids_limit` (1024 works) because Chromium counts
+# every thread against it.
+ARG BASE=areview-review:latest
+FROM ${BASE}
+
+USER root
+ENV PLAYWRIGHT_BROWSERS_PATH=/opt/ms-playwright
+RUN cd /opt/areview \
+ && UV_NO_CACHE=1 uv sync --frozen --no-dev --no-editable --extra browser \
+ && playwright install --with-deps chromium \
+ && rm -rf /var/lib/apt/lists/* /root/.cache
+
+USER 10001:10001

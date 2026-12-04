@@ -1,0 +1,45 @@
+# Functional flow fixture
+
+This example is a small HTTP app with sign-in and checkout flows. The fixture uses
+Python's standard library. The flows write logs and request traces, including an
+assertion for each step.
+
+Put the example files in a Git repository and commit the initial revision. Keep
+`.areview/flows.toml` and the flow scripts in the base revision. From a development
+checkout, run the tester against that revision and a second commit.
+
+```sh
+uv run areview tester run --repo /path/to/fixture --base BASE --head HEAD --out runs/fixture
+```
+
+The tester exports both commits to scratch space and reads the configuration and
+flow scripts from the base revision. The command prints a JSON report. An
+incomplete run exits 1 and reports what interrupted it. The report lists artifact
+paths for each attempt.
+
+Run the CLI directly with repositories and commands you trust. For PRs, use the
+GitHub worker's separate, network-isolated tester container. Its image needs Git
+and the runtimes used by the app and the flows. A custom browser flow also needs
+its browser and driver baked into that image. Configure browser request and write
+logs under `ARTIFACT_DIR` so the runner can stop on reported scope violations.
+
+When the app needs dependencies, populate the matching package cache in the
+tester image. The `install` command supports `npm ci` with `package-lock.json` or
+`npm-shrinkwrap.json`, or `uv sync --frozen` or `uv sync --locked` with `uv.lock`.
+The tester runs each installer offline.
+
+## Browser variant
+
+The same two skills also run through the pages in `app/web.py` with headless Chromium.
+Each attempt records a video, a screenshot per step, a Playwright trace, and a step log.
+
+```sh
+uv sync --extra browser && uv run playwright install chromium
+uv run --extra browser python examples/flows/verify_browser.py --out runs/browser
+```
+
+The script makes three clean runs and three planted functional regressions (sign-in,
+checkout total, and a checkout button that only the UI exercises), writes
+`summary.json`, and exits 1 if an expectation fails. To use the browser flows in your
+own copy, put `flows.browser.toml` at `.areview/flows.toml` on the base branch. Inside
+the worker, set `[github].tester_image` to the image from `docker/Dockerfile.tester`.

@@ -1,0 +1,45 @@
+# Flow map for the example app. aReview reads this file from the PR's base branch,
+# so a PR cannot change the flows that test it.
+
+[app]
+# install = "uv sync --frozen"   # lockfile-only install; this example has no dependencies
+command = "{python} app/server.py"
+port = 0                          # 0 = pick a free localhost port
+ready_path = "/healthz"
+ready_timeout = 20
+
+[[flow]]
+name = "signin-flow"
+paths = ["app/auth.py", "app/server.py"]
+triggers = ["sign-in", "sign in", "login", "session"]
+command = "{python} flows/signin_flow.py"
+bug_category = "auth-regression"
+skill = "skills/signin-flow/SKILL.md"
+timeout = 60
+
+[[flow]]
+name = "checkout-flow"
+paths = ["app/checkout.py", "app/server.py"]
+triggers = ["checkout", "cart", "purchase", "payment"]
+command = "{python} flows/checkout_flow.py"
+bug_category = "checkout-regression"
+skill = "skills/checkout-flow/SKILL.md"
+timeout = 60
+
+# Optional DAST hook (Q9). Requires the scanner to be installed in the sandbox image;
+# not vendored. High-risk alerts count only when their URL maps to a changed file.
+# [[flow]]
+# name = "zap-baseline"
+# kind = "dast"
+# paths = ["app/**"]
+# command = "zap-baseline.py -t {base_url} -J {artifact_dir}/zap.json -I"
+# report = "zap.json"
+# alerts = "site.alerts"
+# risk_field = "riskcode"
+# high_risk = ["3"]
+# title_field = "alert"
+# url_field = "instances.uri"
+# timeout = 900
+# [flow.url_map]
+# "/login*" = ["app/auth.py"]
+# "/checkout*" = ["app/checkout.py"]
