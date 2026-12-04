@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 from areview.agent.render import candidate_to_bug
 from areview.evaluation.dataset import DatasetRecord
 from areview.impact.diff import parse_diff
@@ -180,3 +182,71 @@ def test_batched_blob_reads_match_single_reads(make_repo: MakeRepo) -> None:
     assert {path for _, path in cached} == {*files, "latin1.py"}
     for path in names:
         assert batched.show(latest, path) == single.show(latest, path), path
+
+
+BASE_CLASS = "class Node:\n    def collect(self, path, strict=True):\n        return path\n"
+SUB_BEFORE = (
+    "from nodes import Node\n\n\nclass Session(Node):\n"
+    "    def collect(self, path, strict=True):\n        return path\n\n"
+    "    def run(self):\n        return self.collect('a', strict=False)\n"
+)
+SUB_AFTER = (
+    "from nodes import Node\n\n\nclass Session(Node):\n"
+    "    def run(self):\n        return self.collect('a', strict=False)\n"
+)
+
+
+def _removal(
+    make_repo: MakeRepo, base: dict[str, str], head: dict[str, str]
+) -> tuple[list[str], int]:
+    repo, before, after = make_repo(base, head)
+    report = run_impact(repo, before, after)
+    broken = [fc.reason for c in report.candidates for fc in c.failing_calls]
+    return broken, len(report.unknown_bindings)
+
+
+def test_method_moved_to_a_base_class_is_not_a_missing_caller(make_repo: MakeRepo) -> None:
+    """Regression: a method pulled up into a base class was reported as removed."""
+    files = {"nodes.py": BASE_CLASS, "main.py": SUB_BEFORE}
+    assert _removal(make_repo, files, {"main.py": SUB_AFTER}) == ([], 0)
+
+
+def test_inherited_method_with_another_signature_still_fails(make_repo: MakeRepo) -> None:
+    files = {"nodes.py": "class Node:\n    def collect(self, path):\n        return path\n"}
+    broken, _ = _removal(make_repo, {**files, "main.py": SUB_BEFORE}, {"main.py": SUB_AFTER})
+    [reason] = broken
+    assert reason.startswith("now reaches inherited 'Node.collect'")
+
+
+@pytest.mark.parametrize(
+    "files",
+    [
+        # a base outside the project
+        {"main.py": SUB_BEFORE.replace("from nodes import Node", "from vendor import Node")},
+        # assigned as an attribute instead
+        {"nodes.py": "class Node:\n    collect = print\n", "main.py": SUB_BEFORE},
+        # a template method that only a subclass implements
+        {
+            "nodes.py": "class Node:\n    pass\n",
+            "main.py": SUB_BEFORE,
+            "leaf.py": "from main import Session\n\n\nclass Leaf(Session):\n"
+            "    def collect(self, path, strict=True):\n        return path\n",
+        },
+    ],
+)
+def test_removal_that_cannot_be_followed_is_unknown(
+    make_repo: MakeRepo, files: dict[str, str]
+) -> None:
+    after = files["main.py"].replace(
+        "    def collect(self, path, strict=True):\n        return path\n\n", ""
+    )
+    assert _removal(make_repo, files, {"main.py": after}) == ([], 1)
+
+
+@pytest.mark.parametrize("bases", ["", "(object)", "(Node)"])
+def test_method_that_nothing_provides_is_still_reported(make_repo: MakeRepo, bases: str) -> None:
+    before = SUB_BEFORE.replace("class Session(Node):", f"class Session{bases}:")
+    after = SUB_AFTER.replace("class Session(Node):", f"class Session{bases}:")
+    files = {"nodes.py": "class Node:\n    pass\n", "main.py": before}
+    broken, unknown = _removal(make_repo, files, {"main.py": after})
+    assert broken == ["calls removed 'Session.collect'"] and unknown == 0

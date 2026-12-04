@@ -15,6 +15,7 @@ from typing import Any
 
 from areview.context.untrusted import wrap
 from areview.impact.binding import check_binding
+from areview.impact.callgraph import Lookup, lookup_missing_method
 from areview.impact.contracts import signature_of
 from areview.impact.git import Repo
 from areview.impact.pipeline import ImpactReport
@@ -105,7 +106,11 @@ class RepoTools:
             return {"status": "unknown", "reason": f"no resolved call to {callee} at {file}:{line}"}
         d = graph.definitions.get(callee)
         if d is None:
-            return {"status": "fails", "reason": f"'{callee}' does not exist at head"}
+            status, d = lookup_missing_method(graph, callee)
+            if status is Lookup.UNKNOWN:
+                return {"status": "unknown", "reason": f"'{callee}' may come from elsewhere"}
+            if d is None:
+                return {"status": "fails", "reason": f"'{callee}' does not exist at head"}
         if not isinstance(d.node, FuncNode):
             return {"status": "unknown", "reason": "callee is not a function"}
         res = check_binding(signature_of(d.node), site.args, site.implicit_first, d.decorators)

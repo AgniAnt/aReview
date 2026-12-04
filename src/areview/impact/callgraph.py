@@ -12,6 +12,7 @@ import ast
 import builtins
 from collections import defaultdict
 from dataclasses import dataclass, field
+from enum import StrEnum
 
 from areview.impact.git import Repo
 from areview.impact.pyast import (
@@ -70,6 +71,8 @@ class CallGraph:
     call_sites: list[CallSite]
     unresolved_calls: int
     parse_errors: dict[str, str] = field(default_factory=dict)
+    # class full name -> its bases as project class names; None for one we cannot follow
+    bases: dict[str, tuple[str | None, ...]] = field(default_factory=dict)
     _by_callee: dict[str, list[CallSite]] = field(default_factory=dict, repr=False)
 
     def __post_init__(self) -> None:
@@ -104,6 +107,74 @@ class CallGraph:
         return out
 
 
+class Lookup(StrEnum):
+    FOUND = "found"  # another definition answers the name
+    ABSENT = "absent"  # every place it could come from was checked
+    UNKNOWN = "unknown"  # something we cannot follow may provide it
+
+
+def lookup_missing_method(graph: CallGraph, name: str) -> tuple[Lookup, Definition | None]:
+    """Where `module.Class.method` comes from when the class no longer defines it.
+
+    A name that is not a method of a class still defined at head is simply ABSENT.
+    Inheritance is searched depth-first, which is enough to tell found from absent."""
+    owner, _, method = name.rpartition(".")
+    cls = graph.definitions.get(owner)
+    if cls is None or cls.kind is not SymbolKind.CLASS:
+        return Lookup.ABSENT, None
+    if _provides_dynamically(cls, method):
+        return Lookup.UNKNOWN, None
+    uncertain = False
+    seen = {owner}
+    pending = list(graph.bases.get(owner, ()))
+    while pending:
+        base = pending.pop(0)
+        if base is None:
+            uncertain = True
+            continue
+        if base in seen:
+            continue
+        seen.add(base)
+        found = graph.definitions.get(f"{base}.{method}")
+        if found is not None:
+            return Lookup.FOUND, found
+        definition = graph.definitions[base]
+        uncertain = uncertain or _provides_dynamically(definition, method)
+        pending = [*graph.bases.get(base, ()), *pending]
+    if _subclass_defines(graph, owner, method):
+        uncertain = True  # a template method: `self.x()` may dispatch downwards
+    return (Lookup.UNKNOWN if uncertain else Lookup.ABSENT), None
+
+
+def _provides_dynamically(cls: Definition, method: str) -> bool:
+    """An attribute assignment or `__getattr__` that could stand in for a method."""
+    for node in ast.walk(cls.node):
+        if isinstance(node, ast.FunctionDef) and node.name == "__getattr__":
+            return True
+        if isinstance(node, ast.Assign | ast.AnnAssign):
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            for target in targets:
+                if isinstance(target, ast.Name) and target.id == method:
+                    return True
+                if isinstance(target, ast.Attribute) and target.attr == method:
+                    return True
+    return False
+
+
+def _subclass_defines(graph: CallGraph, owner: str, method: str) -> bool:
+    found = {owner}
+    grew = True
+    while grew:
+        grew = False
+        for name, bases in graph.bases.items():
+            if name not in found and found.intersection(b for b in bases if b):
+                if f"{name}.{method}" in graph.definitions:
+                    return True
+                found.add(name)
+                grew = True
+    return False
+
+
 def build_call_graph(repo: Repo, sha: str, files: list[str] | None = None) -> CallGraph:
     paths = [p for p in (files if files is not None else repo.ls_files(sha)) if p.endswith(".py")]
     trees: dict[str, ast.Module] = {}
@@ -125,9 +196,13 @@ def build_call_graph(repo: Repo, sha: str, files: list[str] | None = None) -> Ca
     }
 
     sites: list[CallSite] = []
+    bases: dict[str, tuple[str | None, ...]] = {}
     unresolved = 0
     for p, tree in trees.items():
         resolver = _Resolver(p, tree, definitions, modules, defs_by_file[p])
+        for d in defs_by_file[p]:
+            if isinstance(d.node, ast.ClassDef):
+                bases[d.full_name] = resolver.bases(d.node)
         for node in ast.walk(tree):
             if not isinstance(node, ast.Call):
                 continue
@@ -137,7 +212,7 @@ def build_call_graph(repo: Repo, sha: str, files: list[str] | None = None) -> Ca
                     unresolved += 1
                 continue
             sites.append(site)
-    return CallGraph(definitions, sites, unresolved, errors)
+    return CallGraph(definitions, sites, unresolved, errors, bases)
 
 
 def _module_of(path: str) -> str:
@@ -205,6 +280,22 @@ class _Resolver:
                     target = f"{base}.{a.name}" if base else a.name
                     out[a.asname or a.name] = target
         return out
+
+    def bases(self, node: ast.ClassDef) -> tuple[str | None, ...]:
+        out: list[str | None] = []
+        for expr in node.bases:
+            parts = _dotted(expr.value if isinstance(expr, ast.Subscript) else expr)
+            if parts == ["object"]:
+                continue
+            target = None
+            if parts and parts[0] in self.imports:
+                target = ".".join([self.imports[parts[0]], *parts[1:]])
+            elif parts and parts[0] in self.top_level:
+                local = ".".join(parts)
+                target = f"{self.module}.{local}" if self.module else local
+            found = self.definitions.get(target) if target else None
+            out.append(target if found and found.kind is SymbolKind.CLASS else None)
+        return tuple(out)
 
     def _enclosing(self, line: int) -> Definition | None:
         funcs = [d for d in self.local_defs if d.kind is not SymbolKind.CLASS]

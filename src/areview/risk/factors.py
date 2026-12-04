@@ -15,6 +15,7 @@ import re
 from dataclasses import dataclass, field
 from pathlib import PurePosixPath
 
+from areview.impact.callgraph import Lookup, lookup_missing_method
 from areview.impact.git import Repo
 from areview.impact.pipeline import ImpactReport, run_impact
 from areview.risk import RiskConfig
@@ -148,7 +149,11 @@ def gather(repo: Repo, base: str, head: str, cfg: RiskConfig) -> tuple[ChangeFac
             callers={
                 n: len({cs.caller for cs in graph.transitive_callers(n, depth)}) for n in names
             },
-            dangling={n: len(graph.callers_of(n)) for n in removed_syms if graph.callers_of(n)},
+            dangling={
+                n: len(graph.callers_of(n))
+                for n in removed_syms
+                if graph.callers_of(n) and lookup_missing_method(graph, n)[0] is Lookup.ABSENT
+            },
             added_text=added,
             removed_text=removed,
         ),

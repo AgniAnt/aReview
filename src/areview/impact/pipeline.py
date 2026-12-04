@@ -5,7 +5,13 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 
 from areview.impact.binding import BindResult, BindStatus, check_binding
-from areview.impact.callgraph import CallGraph, CallSite, build_call_graph
+from areview.impact.callgraph import (
+    CallGraph,
+    CallSite,
+    Lookup,
+    build_call_graph,
+    lookup_missing_method,
+)
 from areview.impact.changes import ChangeAnalysis, ChangedSymbol, ChangeKind, analyze_changes
 from areview.impact.contracts import ContractChange, compare, signature_of
 from areview.impact.diff import FileChange, parse_diff
@@ -116,17 +122,12 @@ def run_impact(repo: Repo, base: str, head: str, depth: int = 2) -> ImpactReport
         direct = [cs for cs in sites if cs.callee == target]
 
         if sym.change is ChangeKind.REMOVED:
-            dangling = [cs for cs in direct if not cs.resolved]
-            if dangling:
+            broken = _calls_broken_by_removal(
+                graph, sym, [cs for cs in direct if not cs.resolved], unknown
+            )
+            if broken:
                 candidates.append(
-                    ImpactCandidate(
-                        sym,
-                        BugCategory.MISSING_CALLER_UPDATE,
-                        None,
-                        tuple(
-                            FailingCall(cs, f"calls removed '{sym.qualname}'") for cs in dangling
-                        ),
-                    )
+                    ImpactCandidate(sym, BugCategory.MISSING_CALLER_UPDATE, None, tuple(broken))
                 )
             continue
 
@@ -164,6 +165,36 @@ def run_impact(repo: Repo, base: str, head: str, depth: int = 2) -> ImpactReport
         candidates=candidates,
         unknown_bindings=unknown,
     )
+
+
+def _calls_broken_by_removal(
+    graph: CallGraph,
+    sym: ChangedSymbol,
+    dangling: list[CallSite],
+    unknown: list[tuple[CallSite, str]],
+) -> list[FailingCall]:
+    """Which calls to a removed definition really fail. A removed method may still be
+    inherited; what cannot be followed is recorded as unknown, never as broken."""
+    if not dangling:
+        return []
+    status, inherited = lookup_missing_method(graph, sym.full_name)
+    if status is Lookup.UNKNOWN:
+        reason = f"'{sym.qualname}' was removed; it may still come from elsewhere in the class"
+        unknown.extend((cs, reason) for cs in dangling)
+        return []
+    if inherited is not None and isinstance(inherited.node, FuncNode):
+        broken = []
+        for cs in dangling:
+            res = check_binding(
+                signature_of(inherited.node), cs.args, cs.implicit_first, inherited.decorators
+            )
+            if res.status is BindStatus.FAILS:
+                reason = f"now reaches inherited '{inherited.qualname}': {res.reason}"
+                broken.append(FailingCall(cs, reason))
+            elif res.status is BindStatus.UNKNOWN:
+                unknown.append((cs, res.reason))
+        return broken
+    return [FailingCall(cs, f"calls removed '{sym.qualname}'") for cs in dangling]
 
 
 def _call_target(sym: ChangedSymbol) -> str:
