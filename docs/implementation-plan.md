@@ -203,7 +203,7 @@ Run the §5.2 loop on the train split: one root-cause change per round, never pa
 - **Evidence**: no artifact (log, screenshot, trace, script), no finding (D3). Artifacts are linked from the comment, optionally through an HTML evidence page (§8).
 - Ships `auth-regression` and `checkout-regression`, with labelled eval records.
 
-As built: flows are scripts reviewed on the target branch. A model may choose among the ones marked `model_selectable`, after Analyze, but does not drive a browser; a model-driven browser agent is not built. Dependencies are prewarmed by an operator step from a pinned mirror, so tester containers have no egress at all, which is stricter than the Q29 default. Both choices still need confirmation.
+As built, the target branch defines the flow scripts and browser plans. An optional selector adds approved flows after Analyze. In directed mode, the worker model chooses among permitted steps in a reviewed plan on base, and the tester replays that order on head and checks the same assertions. The tester container has no network except loopback. Dependencies are prewarmed by an operator step from a pinned mirror, pending confirmation of Q29.
 
 **Exit criteria**: planted auth and checkout regressions in fixture apps are caught with artifacts. Clean fixture PRs produce no tester findings across 3 runs.
 

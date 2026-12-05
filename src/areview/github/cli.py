@@ -18,6 +18,7 @@ Configuration comes from the `[github]` table of areview.toml (secrets via
     # GitHub Enterprise Server (https only; http is accepted for loopback test doubles)
     # api_url = "https://github.example.com/api/v3"
     # clone_url = "https://github.example.com/{repo}.git"
+    # directed_flows = true   # needs tester_image; see areview.tester.directed
 """
 
 from __future__ import annotations
@@ -45,8 +46,10 @@ from areview.llm.base import LLM
 from areview.runner import InProcessRunner, RunRequest
 from areview.schema.result import Complete
 from areview.store import Store
+from areview.tester.directed import Decider
 
 EXIT_INCOMPLETE = 3
+DECISION_TOKEN_CAP = 100_000  # per tester run
 
 
 @dataclass
@@ -64,6 +67,9 @@ class GitHubConfig:
     artifacts_dir: str | None = None
     tester_image: str | None = None
     flow_selection: str = "paths"  # "paths" | "analysis" | "model"; see github.worker
+    # Model-directed decision points for flows whose base branch names a plan. The
+    # worker holds the model; the tester container stays offline. Off by default.
+    directed_flows: bool = False
     api_url: str = API
     clone_url: str = "https://github.com/{repo}.git"
 
@@ -81,6 +87,8 @@ def load_config(path: str | None) -> GitHubConfig:
         raise ValueError(f"[github] flow_selection {gh.flow_selection!r} needs a tester_image")
     if gh.flow_selection == "model" and gh.mode != "agent":
         raise ValueError('[github] flow_selection "model" needs mode = "agent"')
+    if gh.directed_flows and not (gh.tester_image and gh.mode == "agent"):
+        raise ValueError('[github] directed_flows needs a tester_image and mode = "agent"')
     gh.api_url = require_secure_url(gh.api_url, "[github] api_url")
     if "{repo}" not in gh.clone_url:
         raise ValueError("[github] clone_url must contain {repo}")
@@ -113,6 +121,15 @@ def register(subparsers: Any) -> None:
     sp.add_argument("--mode", choices=["agent", "deterministic"], default="deterministic")
     sp.add_argument("--pr-description", help="file with the PR description (untrusted)")
     sp.set_defaults(func=cmd_post_local)
+
+
+def _flow_decider() -> Decider:
+    """A fresh client per tester run, so each has its own small token cap."""
+    from areview.llm.openai_compat import LLMConfig, OpenAICompatLLM
+    from areview.tester.directed import LlmDecider
+
+    settings = LLMConfig.from_env(max_total_tokens=DECISION_TOKEN_CAP, timeout_s=60.0)
+    return LlmDecider(OpenAICompatLLM(settings))
 
 
 def cmd_serve(args: argparse.Namespace) -> int:
@@ -169,6 +186,13 @@ def cmd_worker(args: argparse.Namespace) -> int:
     wiki_cfg = load_wiki_config(raw)
     if gh.bot_login not in risk_cfg.app_logins:
         risk_cfg.app_logins.append(gh.bot_login)
+    decider = _flow_decider if gh.directed_flows else None
+    if decider is not None:
+        try:
+            decider()
+        except Exception as e:  # noqa: BLE001 - missing model settings, bad prices
+            print(f"error: [github] directed_flows needs a model: {e}", file=sys.stderr)
+            return 2
     auth = AppAuth(
         gh.app_id,
         Path(gh.private_key_path).read_text(),
@@ -202,7 +226,9 @@ def cmd_worker(args: argparse.Namespace) -> int:
         flow_selection=gh.flow_selection,
         risk=risk_cfg,
         wiki=wiki_cfg,
-        tester=FunctionalSandbox(replace(sb, image=gh.tester_image)) if gh.tester_image else None,
+        tester=FunctionalSandbox(replace(sb, image=gh.tester_image), decider)
+        if gh.tester_image
+        else None,
         artifacts_dir=Path(gh.artifacts_dir) if gh.artifacts_dir else None,
     )
     host_key = os.environ.get("AREVIEW_API_KEY") or os.environ.get("OPENAI_API_KEY")

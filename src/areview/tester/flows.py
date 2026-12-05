@@ -10,6 +10,11 @@ under a timeout and the scope monitor. Exit code 0 means pass. A flow may write
 `result.json` ({"passed": bool, "failed_step": "..."}) to name the failing step.
 Everything else it writes to ARTIFACT_DIR (logs, screenshots, video, traces) is
 evidence.
+
+Given a directed `Session`, the attempt runs areview's own driver over the flow's
+reviewed plan instead of `flow.command`. Only a failed reviewed step counts as a
+failure; a decision that could not be made, or a journey that could not be driven, is
+an `error`, which makes the run incomplete.
 """
 
 from __future__ import annotations
@@ -17,6 +22,7 @@ from __future__ import annotations
 import json
 import re
 import subprocess
+import sys
 import tempfile
 import time
 from collections.abc import Sequence
@@ -28,10 +34,19 @@ from urllib.parse import urlsplit
 
 from areview.tester.config import FlowConfig, FlowSpec, expand
 from areview.tester.devserver import child_env, kill_group
+from areview.tester.directed import (
+    DECISIONS_LOG,
+    DRIVER_STEP_FAILED,
+    Channel,
+    DecisionError,
+    Session,
+)
 from areview.tester.monitor import ScopeMonitor, scope_note
 
 RESULT_FILE = "result.json"
 OUTPUT_LOG = "output.log"
+# `-P` keeps the flow checkout off the import path.
+DIRECTED_DRIVER = (sys.executable, "-P", "-m", "areview.tester.directed_driver")
 
 
 @dataclass
@@ -117,6 +132,8 @@ class FlowRun:
     failed_step: str = ""
     violations: list[str] = field(default_factory=list)
     error: str = ""
+    directed: bool = False
+    steps: list[str] = field(default_factory=list)  # plan steps chosen, in order
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -132,6 +149,7 @@ def run_flow(
     run_dir: Path,
     allowed_roots: list[Path],
     passthrough: list[str] | None = None,
+    session: Session | None = None,
 ) -> FlowRun:
     run_dir.parent.mkdir(parents=True, exist_ok=True)
     run_dir = Path(tempfile.mkdtemp(prefix=f"{run_dir.name}-", dir=run_dir.parent))
@@ -153,6 +171,11 @@ def run_flow(
     port = str(urlsplit(base_url).port or "")
     argv = expand(flow.command, port=port, base_url=base_url, artifact_dir=str(artifact_dir))
     monitor = ScopeMonitor(artifact_dir, allowed_roots=[cwd, *allowed_roots], base_url=base_url)
+    channel = Channel(session) if session else None
+    if channel and session:
+        argv = list(DIRECTED_DRIVER)
+        env["AREVIEW_PLAN"] = session.plan.model_dump_json()
+        env["AREVIEW_DECIDE_FD"] = str(channel.far.fileno())
     timed_out = False
     error = ""
     rc: int | None = None
@@ -167,26 +190,41 @@ def run_flow(
                 stdout=log,
                 stderr=subprocess.STDOUT,
                 start_new_session=True,
+                pass_fds=(channel.far.fileno(),) if channel else (),
             )
         except OSError as e:
             proc = None
             error = f"could not start flow: {e}"
         if proc is not None:
             try:
+                if channel:
+                    channel.far.close()  # the driver holds it; EOF then means it left
                 while proc.poll() is None:
                     if time.monotonic() - t0 > flow.timeout:
                         timed_out = True
                         break
                     if monitor.check():
                         break  # scope violation: kill the run now
-                    time.sleep(0.05)
+                    if channel:
+                        channel.serve(0.05)
+                    else:
+                        time.sleep(0.05)
+            except (DecisionError, OSError) as e:
+                if session is None:
+                    raise
+                session.error = str(e)[:500]
             finally:
                 kill_group(proc, grace=1.0)
             rc = proc.returncode
+    if channel:
+        channel.close()
     duration = time.monotonic() - t0
     violations = monitor.finish()
 
     result = _read_result(artifact_dir / RESULT_FILE)
+    if session:
+        error = error or _directed_error(session, rc, result, output_log)
+        _write_decisions(artifact_dir / DECISIONS_LOG, session)
     passed = (
         not error
         and not timed_out
@@ -222,7 +260,30 @@ def run_flow(
         failed_step=failed_step,
         violations=violations,
         error=error,
+        directed=session is not None,
+        steps=list(session.done) if session else [],
     )
+
+
+def _directed_error(session: Session, rc: int | None, result: dict[str, Any], log: Path) -> str:
+    """Why a directed attempt proves nothing either way, or "" if it passed or a
+    reviewed step failed. The tester's own record of the steps has the last word."""
+    if session.error:
+        return f"directed run stopped: {session.error}"
+    if rc == 0 and session.finished and result.get("passed") is True:
+        return ""
+    if rc == DRIVER_STEP_FAILED and result.get("passed") is False and session.done:
+        return ""
+    return f"directed driver did not finish (exit {rc}): {_last_line(log)}"
+
+
+def _write_decisions(path: Path, session: Session) -> None:
+    path.unlink(missing_ok=True)  # never write through something left there
+    rows = list(session.trace)
+    if session.error:
+        rows.append({"stopped": session.error})
+    with path.open("x") as fh:
+        fh.writelines(json.dumps(row) + "\n" for row in rows)
 
 
 def _read_result(path: Path) -> dict[str, Any]:

@@ -8,6 +8,11 @@ For each selected flow:
   head fails twice, evidence    -> "regression" and one ExternalFinding (source "tester")
   a scope violation anywhere    -> "scope_violation", no finding, report incomplete (D6)
 
+In directed mode (`areview.tester.directed`) a flow with a reviewed plan is walked step
+by step instead: the decider orders the permitted steps on base, and head and its retry
+repeat that order. A base app the plan cannot verify, or any decision that cannot be
+made, leaves the report incomplete.
+
 Findings never carry a fix: `diff_fix_suggestion` is a note-only diff (D14).
 Any crash surfaces as `incomplete`, never as a clean report (D13).
 """
@@ -27,6 +32,7 @@ from areview.impact.diff import FileChange
 from areview.schema.bugs import Bug, BugCategory, format_line_range
 from areview.tester.config import FlowConfig, FlowSpec
 from areview.tester.devserver import DevServer, DevServerError, run_install
+from areview.tester.directed import Directed, Session
 from areview.tester.flows import (
     Alert,
     FlowRun,
@@ -94,9 +100,10 @@ def finding_to_dict(f: ExternalFinding) -> dict[str, Any]:
 
 
 class TesterRunner:
-    def __init__(self, config: FlowConfig, out_dir: Path) -> None:
+    def __init__(self, config: FlowConfig, out_dir: Path, directed: Directed | None = None) -> None:
         self.config = config
         self.out_dir = out_dir
+        self.directed = directed
 
     def run(
         self,
@@ -178,6 +185,10 @@ class TesterRunner:
                     head_flows.append(f)
             elif not run.passed:
                 o.status, o.detail = "broken_on_base", run.failed_step or run.error
+                if run.directed:
+                    report.incomplete = (
+                        f"{f.name}: the directed plan did not verify the base app: {o.detail}"
+                    )
             else:
                 head_flows.append(f)
         self._flag_violations(report)
@@ -225,8 +236,9 @@ class TesterRunner:
             for f in flows:
                 o = outcomes[f.name]
                 for attempt in (1, 2):
+                    session = self._session(f, side, o)
                     with DevServer(app, checkout, server_log) as srv:
-                        run = self._run_one(f, side, attempt, flow_cwd, srv.base_url)
+                        run = self._run_one(f, side, attempt, flow_cwd, srv.base_url, session)
                     o.runs.append(run)
                     if run.violations or run.error or run.timed_out:
                         return ""  # nothing after a broken run can be trusted
@@ -236,7 +248,23 @@ class TesterRunner:
             return str(e)
         return ""
 
-    def _run_one(self, f: FlowSpec, side: str, attempt: int, cwd: Path, base_url: str) -> FlowRun:
+    def _session(self, f: FlowSpec, side: str, outcome: FlowOutcome) -> Session | None:
+        if self.directed is None or f.name not in self.directed.plans:
+            return None
+        replay = None
+        if side == "head":  # the order base ran, from this process's own record
+            replay = next(run.steps for run in outcome.runs if run.side == "base")
+        return Session(f.name, self.directed.plans[f.name], self.directed.decider, replay)
+
+    def _run_one(
+        self,
+        f: FlowSpec,
+        side: str,
+        attempt: int,
+        cwd: Path,
+        base_url: str,
+        session: Session | None,
+    ) -> FlowRun:
         suffix = "" if attempt == 1 else f"-retry{attempt - 1}"
         return run_flow(
             f,
@@ -247,6 +275,7 @@ class TesterRunner:
             run_dir=self.out_dir / side / f"{_safe(f.name)}{suffix}",
             allowed_roots=[],
             passthrough=self.config.app.env_passthrough,
+            session=session,
         )
 
     def _flag_violations(self, report: TesterReport) -> None:
@@ -397,10 +426,17 @@ def _flow_finding(
     file, lines = anchor
     step = _clean(run.failed_step or run.error or f"exit code {run.returncode}")
     listed = "\n".join(f"- `{_clean(a, 1000)}`" for a in evidence)
+    if run.directed:
+        reproduce = (
+            f"walk the reviewed plan `{_clean(f.plan)}` against the app built from head, "
+            f"steps in this order: `{_clean(', '.join(run.steps), 600)}`"
+        )
+    else:
+        reproduce = f"start the app from head and run `{_clean(f.command)}` with BASE_URL set to it"
     comment = (
         f"The `{_clean(f.name)}` flow passes on the base branch and fails on this PR's head, "
         f"on the first run and on one retry. Failing step: `{step}`. "
-        f"Reproduce: start the app from head and run `{_clean(f.command)}` with BASE_URL set to it"
+        f"Reproduce: {reproduce}"
         + (f" (verification skill: `{_clean(f.skill)}`)" if f.skill else "")
         + (
             f". The change at `{_clean(file)}:{lines}` is the first changed hunk the flow covers."

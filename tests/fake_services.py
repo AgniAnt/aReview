@@ -11,7 +11,7 @@ double inside a container. It needs only the stdlib, fastapi, and uvicorn.
     python tests/fake_services.py github --port 9100 --state pulls.json
 
 Model names select behaviour: a name containing "fail" answers HTTP 500, one containing
-"refuse" returns a refusal.
+"refuse" returns a refusal, and one containing "offlist" picks a step nobody permitted.
 """
 
 from __future__ import annotations
@@ -194,6 +194,11 @@ def _chat(state: ModelState, body: dict[str, Any]) -> tuple[int, dict[str, Any]]
         names = spec["parameters"]["properties"]["flows"]["items"]["properties"]["name"]["enum"]
         picked = [{"name": n, "reason": "scripted selector"} for n in names]
         return 200, _completion(model, call=("submit_flow_selection", {"flows": picked}))
+    if "choose_step" in tools:  # takes the last permitted step, so order differs from the plan
+        spec = next(t["function"] for t in body["tools"] if t["function"]["name"] == "choose_step")
+        step = spec["parameters"]["properties"]["step"]["enum"][-1]
+        step = "delete-account" if "offlist" in model else step
+        return 200, _completion(model, call=("choose_step", {"step": step}))
     if "submit_verdict" in tools:
         verdict = {
             "verdict": "confirmed",

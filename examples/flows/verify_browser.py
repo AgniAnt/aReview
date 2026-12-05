@@ -8,6 +8,11 @@ flow map, then runs `areview tester run` on:
   - one planted functional regression per row of REGRESSIONS: the named flow must
     report it, with a video, screenshots, a trace, and a step log.
 Writes summary.json under --out and exits 1 if any expectation is not met.
+
+`--directed` walks the same journeys through their reviewed plans instead, with the
+tester asking this process which permitted step to run over its stdio, as the worker
+does. The decider here is a stand-in that picks by position, a different way on each
+run. No model is used, so this says nothing about how a model would choose.
 """
 
 from __future__ import annotations
@@ -20,8 +25,14 @@ import subprocess
 import sys
 import tempfile
 import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
+
+from areview.impact.git import Repo
+from areview.tester.broker import converse
+from areview.tester.config import load_flow_config
+from areview.tester.directed import Decider, Decision, Plan, load_plans
 
 EXAMPLE = Path(__file__).resolve().parent
 
@@ -84,20 +95,59 @@ def change(repo: Path, base: str, path: str, old: str, new: str) -> str:
     return git(repo, "rev-parse", "HEAD")
 
 
-def test_app(repo: Path, base: str, head: str, out: Path) -> tuple[dict[str, Any], float]:
+class ByPosition:
+    """Stand-in for a model: picks the permitted step at a position that depends on the
+    run number, so runs walk different orders."""
+
+    def __init__(self, run: int) -> None:
+        self.run = run
+
+    def choose(self, plan: Plan, decision: Decision) -> str:
+        offset = (0, -1, 1)[self.run % 3]
+        return decision.permitted[offset % len(decision.permitted)]
+
+
+def _unusable(detail: str) -> dict[str, Any]:
+    return {"incomplete": detail, "outcomes": [], "findings": []}
+
+
+def test_app(
+    repo: Path, base: str, head: str, out: Path, decider: Decider | None = None
+) -> tuple[dict[str, Any], float]:
     started = time.monotonic()
     argv = [sys.executable, "-m", "areview.cli", "tester", "run", "--repo", str(repo)]
     argv += ["--base", base, "--head", head, "--out", str(out)]
-    proc = subprocess.run(argv, capture_output=True, text=True, timeout=900, check=False)
-    try:
-        report: dict[str, Any] = json.loads(proc.stdout)
-    except ValueError:
-        report = {
-            "incomplete": f"exit {proc.returncode}: {proc.stderr[-2000:]}",
-            "outcomes": [],
-            "findings": [],
-        }
+    if decider is None:
+        proc = subprocess.run(argv, capture_output=True, text=True, timeout=900, check=False)
+        try:
+            report: dict[str, Any] = json.loads(proc.stdout)
+        except ValueError:
+            report = _unusable(f"exit {proc.returncode}: {proc.stderr[-2000:]}")
+        return report, round(time.monotonic() - started, 2)
+    config = load_flow_config(Repo(repo), base)
+    assert config is not None
+    talk = converse(
+        [*argv, "--directed", "stdio"],
+        # The tester process gets no model setting or key.
+        env={k: v for k, v in os.environ.items() if not k.startswith(("AREVIEW_", "OPENAI_"))},
+        plans=load_plans(Repo(repo), base, config),
+        decider=decider,
+        timeout_s=900,
+        max_report_bytes=1_000_000,
+    )
+    report = talk.report or _unusable(talk.error)
+    if talk.error:
+        report = _unusable(talk.error)
+    report["decisions"] = talk.decisions
     return report, round(time.monotonic() - started, 2)
+
+
+def orders(report: dict[str, Any]) -> dict[str, list[list[str]]]:
+    """For each flow, the plan steps of every attempt as "side: steps"."""
+    return {
+        o["flow"]: [[run["side"], *run["steps"]] for run in o["runs"] if run.get("directed")]
+        for o in report["outcomes"]
+    }
 
 
 def artifacts(report: dict[str, Any], flow: str, side: str) -> list[str]:
@@ -116,7 +166,10 @@ def has_evidence(paths: list[str]) -> bool:
     return {".webm", ".png", ".zip", ".log"} <= suffixes
 
 
-def verify(out: Path, clean_runs: int = 3) -> dict[str, Any]:
+def verify(
+    out: Path, clean_runs: int = 3, decider: Callable[[int], Decider] | None = None
+) -> dict[str, Any]:
+    """`decider`, given a run number, switches the runs to directed mode."""
     out = out.resolve()
     out.mkdir(parents=True, exist_ok=True)
     results: dict[str, Any] = {"clean": [], "regressions": []}
@@ -125,7 +178,8 @@ def verify(out: Path, clean_runs: int = 3) -> dict[str, Any]:
         base = build_fixture(repo)
         head = change(repo, base, "app/server.py", '"""A tiny stdlib app', '"""A small stdlib app')
         for n in range(1, clean_runs + 1):
-            report, seconds = test_app(repo, base, head, out / f"clean-{n}")
+            chooser = decider(n - 1) if decider else None
+            report, seconds = test_app(repo, base, head, out / f"clean-{n}", chooser)
             statuses = {o["flow"]: o["status"] for o in report["outcomes"]}
             ok = (
                 report["incomplete"] is None
@@ -140,11 +194,14 @@ def verify(out: Path, clean_runs: int = 3) -> dict[str, Any]:
                     "statuses": statuses,
                     "seconds": seconds,
                     "incomplete": report["incomplete"],
+                    "orders": orders(report),
+                    "decisions": report.get("decisions", []),
                 }
             )
         for n, (name, path, old, new, flow, category) in enumerate(REGRESSIONS, 1):
             head = change(repo, base, path, old, new)
-            report, seconds = test_app(repo, base, head, out / f"regression-{n}")
+            chooser = decider(n - 1) if decider else None
+            report, seconds = test_app(repo, base, head, out / f"regression-{n}", chooser)
             found = [
                 (f["symbol"], f["bug"]["bug_category"], f["bug"]["changed_file"])
                 for f in report["findings"]
@@ -167,6 +224,7 @@ def verify(out: Path, clean_runs: int = 3) -> dict[str, Any]:
                     "head_artifacts": sorted(str(Path(p).relative_to(out)) for p in evidence),
                     "seconds": seconds,
                     "incomplete": report["incomplete"],
+                    "orders": orders(report),
                 }
             )
     results["ok"] = all(r["ok"] for r in [*results["clean"], *results["regressions"]])
@@ -180,8 +238,9 @@ def main() -> int:
     )
     parser.add_argument("--out", type=Path, default=Path("runs/browser"))
     parser.add_argument("--clean-runs", type=int, default=3)
+    parser.add_argument("--directed", action="store_true", help="walk the reviewed plans")
     args = parser.parse_args()
-    results = verify(args.out, args.clean_runs)
+    results = verify(args.out, args.clean_runs, ByPosition if args.directed else None)
     for row in results["clean"]:
         print(
             f"{'PASS' if row['ok'] else 'FAIL'}  clean run {row['run']} ({row['seconds']}s) {row['statuses']}"

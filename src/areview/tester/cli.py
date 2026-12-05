@@ -17,6 +17,14 @@ from areview.impact.diff import FileChange, parse_diff
 from areview.impact.git import GitError, Repo
 from areview.tester import prewarm
 from areview.tester.config import FLOWS_PATH, load_flow_config
+from areview.tester.directed import (
+    REPORT_KEY,
+    Decider,
+    Directed,
+    FirstPermitted,
+    StdioDecider,
+    load_plans,
+)
 from areview.tester.flows import select_flows, unapproved
 from areview.tester.runner import TesterReport, TesterRunner
 
@@ -44,8 +52,10 @@ def run_tester(
     out: Path,
     suspected: Sequence[str] = (),
     picked: Sequence[str] = (),
+    decider: Decider | None = None,
 ) -> TesterReport:
-    """Run the base branch's functional flows on a trusted local repository."""
+    """Run the base branch's functional flows on a trusted local repository. With a
+    `decider`, flows that name a plan are walked step by step in the order it picks."""
     args = argparse.Namespace(
         repo=str(repo),
         head_checkout=None,
@@ -55,11 +65,20 @@ def run_tester(
         out=str(out),
         suspected=list(suspected),
         model_flow=list(picked),
+        directed="off",
     )
-    return _run_report(args)
+    return _run_report(args, decider)
 
 
-def _run_report(args: argparse.Namespace) -> TesterReport:
+def _decider(mode: str) -> Decider | None:
+    if mode == "first":
+        return FirstPermitted()
+    if mode == "stdio":
+        return StdioDecider(sys.stdin, sys.stdout)
+    return None
+
+
+def _run_report(args: argparse.Namespace, decider: Decider | None = None) -> TesterReport:
     repo = Repo(Path(args.repo or args.head_checkout or "."))
     base, head = repo.resolve(args.base), repo.resolve(args.head)
     cfg = load_flow_config(repo, base)
@@ -71,7 +90,9 @@ def _run_report(args: argparse.Namespace) -> TesterReport:
     picked = args.model_flow or []
     if not select_flows(cfg, [c.display_path for c in changes], suspected, picked):
         return TesterReport(ignored_picks=unapproved(cfg, picked))
-    runner = TesterRunner(cfg, Path(args.out).resolve())
+    decider = decider or _decider(args.directed)
+    directed = Directed(load_plans(repo, base, cfg), decider) if decider else None
+    runner = TesterRunner(cfg, Path(args.out).resolve(), directed)
     if args.base_checkout:
         return runner.run(
             Path(args.base_checkout),
@@ -113,7 +134,10 @@ def cmd_run(args: argparse.Namespace) -> int:
         report = TesterReport(incomplete=f"tester setup failed: {e}")
     if args.shared_output:
         _share_output(Path(args.out).resolve())
-    print(report.to_json())
+    if args.directed == "stdio":  # one frame, so it cannot be mistaken for a request
+        print(json.dumps({REPORT_KEY: report.to_dict()}), flush=True)
+    else:
+        print(report.to_json())
     if report.incomplete:
         print(f"tester incomplete: {report.incomplete}", file=sys.stderr)
         return 1
@@ -171,6 +195,14 @@ def register(subparsers: Any) -> None:
         "--model-flow",
         action="append",
         help="flow asked for by the selector; runs only if model_selectable on base (repeatable)",
+    )
+    sp.add_argument(
+        "--directed",
+        choices=["off", "first", "stdio"],
+        default="off",
+        help="walk flows that name a plan step by step: `first` takes the first permitted "
+        "step (no model); `stdio` asks the process on stdin/stdout, which holds the model "
+        "(used by the sandbox)",
     )
     sp.add_argument("--out", default="tester-out", help="artifact directory")
     sp.add_argument(

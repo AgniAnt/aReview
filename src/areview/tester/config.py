@@ -19,6 +19,7 @@ test it. Example (see `examples/flows/flows.toml`):
     skill = "skills/signin-flow/SKILL.md"
     description = "A user can sign in and keep a session"
     model_selectable = true                 # the flow selector may ask for it
+    plan = "flows/directed/signin.toml"     # optional; used only in directed mode
 
 Placeholders in commands: `{python}`, `{port}`, `{base_url}`, `{artifact_dir}`.
 """
@@ -81,6 +82,9 @@ class FlowSpec(BaseModel):
     # Approval, given on the target branch, for the model-assisted selector to ask for
     # this flow when the changed paths alone would not run it (areview.agent.flow_select).
     model_selectable: bool = False
+    # A plan of reviewed steps on the target branch, walked instead of `command` when
+    # model-directed decision points are switched on (areview.tester.directed).
+    plan: str = ""
     timeout: float = Field(default=120.0, gt=0)
 
     # kind = "dast": a scanner command that writes a JSON report into ARTIFACT_DIR.
@@ -96,6 +100,12 @@ class FlowSpec(BaseModel):
     def _dast_fields(self) -> FlowSpec:
         if self.kind == "dast" and not (self.report and self.alerts):
             raise ValueError(f"dast flow {self.name!r} needs `report` and `alerts`")
+        return self
+
+    @model_validator(mode="after")
+    def _plan_fields(self) -> FlowSpec:
+        if self.plan and not (self.kind == "flow" and self.bug_category in SELECTABLE_CATEGORIES):
+            raise ValueError(f"flow {self.name!r}: only a functional flow may name a `plan`")
         return self
 
     @model_validator(mode="after")

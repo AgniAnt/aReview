@@ -124,6 +124,12 @@ workspace scratch, the read-only checkout, and no model or GitHub token. Put any
 browser runtime and offline package cache in its image. Use the review image for the
 standard-library fixture. [Fixture setup](../examples/flows/README.md)
 
+For model-directed browser steps, set `[github].directed_flows = true` in agent mode
+and configure the worker's model endpoint. The tester asks for decisions over stdio
+and stays on `--network none`. The worker checks each request against its own copy
+of the target-branch plan before calling the model. `tester-decisions.json` records
+the choices and model usage in the job's private artifact directory.
+
 ## Prewarm tester dependencies
 
 The tester installs offline. To give it the packages a trusted lockfile names, fill a

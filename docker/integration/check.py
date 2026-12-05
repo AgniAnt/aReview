@@ -284,6 +284,7 @@ class Harness:
         network: str = REVIEW_NET,
         tester: bool | str = False,
         flow_selection: str = "paths",
+        directed: bool = False,
     ) -> Path:
         lines = [
             "[github]",
@@ -302,6 +303,7 @@ class Harness:
             image = TESTER_IMAGE if tester is True else tester
             lines.append(f'tester_image = "{image}"')
             lines.append(f'flow_selection = "{flow_selection}"')
+            lines.append(f"directed_flows = {str(directed).lower()}")
         lines += [
             "[sandbox]",
             f'image = "{IMAGE}"',
@@ -414,6 +416,7 @@ class Harness:
         body: str = "",
         frontier: str = "scripted-frontier",
         base: str = "",
+        worker_env: dict[str, str] | None = None,
     ) -> dict[str, Any]:
         """Webhook in, one worker pass, and what changed on the fake GitHub."""
         before = (
@@ -428,7 +431,7 @@ class Harness:
             )
         proc = subprocess.run(
             self.areview("github", "--config", str(config), "worker", "--once"),
-            env=self.env(frontier),
+            env=self.env(frontier) | (worker_env or {}),
             capture_output=True,
             text=True,
             timeout=600,
@@ -956,6 +959,65 @@ def prewarmed_tester_containers(h: Harness) -> None:
 # --- docker lifecycle ------------------------------------------------------------
 
 
+def directed_containers(h: Harness) -> None:
+    """Model-directed decision points: the worker holds the (scripted) model, the tester
+    container stays on network `none` and asks over its stdio."""
+    config = h.config("directed", tester=True, directed=True)
+    base = h.origin.browser_base
+    web = h.origin.read("app/web.py")
+    key = "sk-decider-" + secrets.token_hex(8)
+    host_model = {"AREVIEW_BASE_URL": f"{h.model_url}/v1", "AREVIEW_API_KEY": key}
+
+    def run(number: int, source: str, cheap: str = "scripted-cheap") -> dict[str, Any]:
+        head = h.origin.pull(number, {"app/web.py": source}, base)
+        env = host_model | {"AREVIEW_CHEAP_MODEL": cheap}
+        return h.review(number, head, config, base=base, worker_env=env)
+
+    def decisions(number: int) -> list[dict[str, Any]]:
+        paths = (p for job in h.retained(number) for p in job.glob("tester-decisions.json"))
+        return [json.loads(p.read_text()) for p in paths]
+
+    seen = len(h.model_log())
+    broken = web.replace('fetch("/checkout", {method', 'fetch("/check-out", {method')
+    got = run(30, broken)
+    h.report.check(
+        "directed tester container: UI-only checkout regression is reported",
+        got["rc"] == 0 and "checkout-regression" in json.dumps(got["checks"]),
+        got,
+    )
+    calls = [c for c in h.model_log()[seen:] if "choose_step" in json.dumps(c["body"].get("tools"))]
+    h.report.check(
+        "the worker made the decisions, offering only the closed-list choice",
+        bool(calls)
+        and all(c["authorization"] == f"Bearer {key}" for c in calls)
+        and all(
+            [t["function"]["name"] for t in c["body"]["tools"]] == ["choose_step"] for c in calls
+        ),
+        len(calls),
+    )
+    record = decisions(30)
+    h.report.check(
+        "the retained decision record has the choices and the model usage",
+        bool(record) and bool(record[0]["decisions"]) and record[0]["usage"]["calls"] == len(calls),
+        record,
+    )
+    clean = [run(number, web + f"# directed {number}\n") for number in (31, 32, 33)]
+    h.report.check(
+        "directed tester container: three clean pull requests produce no findings",
+        all(c["rc"] == 0 and c["titles"] == ["No bugs found"] for c in clean),
+        [(c["titles"], c["log"][-600:]) for c in clean],
+    )
+    rejected = run(34, web + "# directed offlist\n", cheap="scripted-offlist")
+    record = decisions(34)
+    h.report.check(
+        "a choice outside the permit list leaves the review incomplete",
+        any("incomplete" in t.lower() for t in rejected["titles"])
+        and bool(record)
+        and "rejected choice" in record[0]["stopped"],
+        (rejected["titles"], record),
+    )
+
+
 def docker_cleanup() -> None:
     sh("docker", "rm", "-f", f"{PREFIX}-model", f"{PREFIX}-proxy", f"{PREFIX}-mirror", check=False)
     sh("docker", "network", "rm", UP_NET, REVIEW_NET, WEAK_NET, check=False)
@@ -1104,6 +1166,7 @@ def run(out: Path, *, local: bool, build: bool = True) -> Report:
                 tester_containers,
                 browser_tester_containers,
                 selector_containers,
+                directed_containers,
                 prewarmed_tester_containers,
             ]
         scenarios.append(privilege_summary)

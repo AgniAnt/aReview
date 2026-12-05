@@ -3,20 +3,27 @@
 from __future__ import annotations
 
 import json
+import logging
 import shutil
 import subprocess
 import tempfile
 import uuid
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any, Protocol
 
 from areview.agent.flow_select import MAX_OBSERVATIONS, one_line
 from areview.agent.review import ExternalFinding
+from areview.impact.git import GitError, Repo
 from areview.risk.factors import VerificationEvidence
 from areview.sandbox.runner import ContainerRunner, SandboxConfig, _run_dirs
 from areview.schema.bugs import Bug, BugCategory
+from areview.tester.broker import Conversation, converse
+from areview.tester.config import FlowConfigError, load_flow_config
+from areview.tester.directed import Decider, LlmDecider, Plan, load_plans
+
+log = logging.getLogger("areview.sandbox.tester")
 
 MAX_REPORT_BYTES = 1_000_000
 MAX_ARTIFACT_BYTES = 100_000_000
@@ -51,8 +58,12 @@ class FunctionalTester(Protocol):
 
 
 class FunctionalSandbox:
-    def __init__(self, config: SandboxConfig) -> None:
+    def __init__(self, config: SandboxConfig, decider: Callable[[], Decider] | None = None) -> None:
+        """With a `decider` factory (opt-in), flows whose base branch names a plan are
+        walked step by step. The model stays in this process; the tester asks over its
+        stdio and keeps `--network none` and no credentials."""
         self.container = ContainerRunner(config)
+        self.decider = decider
 
     def run(
         self,
@@ -68,11 +79,14 @@ class FunctionalSandbox:
         The tester only uses them to choose among flows the target branch defines."""
         name = f"areview-tester-{uuid.uuid4().hex[:16]}"
         try:
+            plans = self._plans(checkout, base) if self.decider else {}
             with tempfile.TemporaryDirectory(prefix="areview-tester-") as tmp:
                 out, inputs = _run_dirs(Path(tmp))
                 argv = self.container.container_command(
                     checkout, "deterministic", name, out, inputs, []
                 )
+                if plans:
+                    argv.insert(argv.index("run") + 1, "-i")
                 argv += [
                     "areview",
                     "tester",
@@ -90,22 +104,31 @@ class FunctionalSandbox:
                 # `=` keeps a value that starts with "-" from being read as an option.
                 argv += [f"--suspected={one_line(s)}" for s in suspected[:MAX_OBSERVATIONS]]
                 argv += [f"--model-flow={one_line(p)}" for p in picked[:MAX_PICKS]]
-                proc = subprocess.run(
-                    argv,
-                    env=self.container.cli_env({}),
-                    capture_output=True,
-                    text=True,
-                    timeout=self.container.config.timeout_s,
-                    check=False,
-                )
-                if proc.returncode not in (0, 1) or len(proc.stdout) > MAX_REPORT_BYTES:
-                    return _incomplete(
-                        f"tester exited {proc.returncode} or exceeded its report limit"
+                if plans:
+                    talk = self._direct(argv, name, plans, retain)
+                    if talk.error:
+                        return _incomplete(f"directed run stopped: {talk.error}"[:1000])
+                    returncode, report = talk.returncode, talk.report
+                    if returncode not in (0, 1):
+                        return _incomplete(f"tester exited {returncode}")
+                else:
+                    proc = subprocess.run(
+                        argv,
+                        env=self.container.cli_env({}),
+                        capture_output=True,
+                        text=True,
+                        timeout=self.container.config.timeout_s,
+                        check=False,
                     )
-                report = json.loads(proc.stdout)
+                    returncode = proc.returncode
+                    if returncode not in (0, 1) or len(proc.stdout) > MAX_REPORT_BYTES:
+                        return _incomplete(
+                            f"tester exited {returncode} or exceeded its report limit"
+                        )
+                    report = json.loads(proc.stdout)
                 if not isinstance(report, dict):
                     return _incomplete("tester report was not a JSON object")
-                if proc.returncode or report.get("incomplete"):
+                if returncode or report.get("incomplete"):
                     return _incomplete(
                         str(report.get("incomplete") or "tester did not finish")[:1000]
                     )
@@ -113,8 +136,43 @@ class FunctionalSandbox:
         except subprocess.TimeoutExpired:
             self.container.kill(name)
             return _incomplete("tester timed out")
+        except (FlowConfigError, GitError) as exc:
+            return _incomplete(f"tester setup failed: {exc}"[:1000])
         except (OSError, ValueError, TypeError, KeyError) as exc:
             return _incomplete(f"tester output was unusable: {type(exc).__name__}")
+
+    def _plans(self, checkout: Path, base: str) -> dict[str, Plan]:
+        """This process's own copy of the reviewed plans, read at the base commit."""
+        repo = Repo(checkout)
+        config = load_flow_config(repo, base)
+        plans = {} if config is None else load_plans(repo, base, config)
+        if not plans:
+            log.warning("directed flows are on, but the base branch names no plan")
+        return plans
+
+    def _direct(
+        self, argv: list[str], name: str, plans: dict[str, Plan], retain: Path
+    ) -> Conversation:
+        """Run the tester while answering its decision requests, and keep the record."""
+        assert self.decider is not None
+        decider = self.decider()
+        talk = converse(
+            [*argv, "--directed", "stdio"],
+            env=self.container.cli_env({}),
+            plans=plans,
+            decider=decider,
+            timeout_s=self.container.config.timeout_s,
+            max_report_bytes=MAX_REPORT_BYTES,
+            kill=lambda: self.container.kill(name),
+        )
+        record = {
+            "decisions": talk.decisions,
+            "stopped": talk.error,
+            "usage": decider.llm.usage_summary() if isinstance(decider, LlmDecider) else None,
+        }
+        retain.mkdir(parents=True, exist_ok=True)
+        (retain / "tester-decisions.json").write_text(json.dumps(record, indent=2) + "\n")
+        return talk
 
 
 def _record_selection(report: dict[str, Any], outcomes: list[Any], retain: Path) -> None:

@@ -27,6 +27,7 @@ cache_dir = "var/cache"
 shadow = true
 mode = "deterministic"
 flow_selection = "paths"   # or "analysis" / "model", see "Choosing flows"
+directed_flows = false     # optional model-directed browser steps in agent mode
 profiles = []              # agent mode only, see "Review profiles"
 
 [risk]
@@ -67,6 +68,10 @@ With a `tester_image` set, `[github].flow_selection` decides which verification 
 A flow is on the approved list only if the **target branch** marks it `model_selectable = true`, it is a functional flow with a `skill` document, and its category is `auth-regression`, `checkout-regression`, or `logic-error`. The selector has no tools and can only return names from that list. It cannot write steps or commands, name an address, remove a path-selected flow, or start a scanner. The tester checks each name against the base flow map again. A failed or refused selection leaves the review incomplete.
 
 The selector reads each approved flow's skill document, so keep real credentials out of those files. Measure a mode on a trusted dataset with `areview eval --tester --flow-selection analysis`; no real model has driven the selector yet.
+
+### Model-directed browser steps
+
+Set `[github].directed_flows = true` in agent mode with a browser tester image and a model endpoint configured on the worker. A flow can use this mode when its target-branch definition names a reviewed browser plan. The worker's model chooses the next permitted step on the base app from a closed list. The isolated tester repeats that order on the head app and checks the same assertions. The worker retains its decisions and usage in `tester-decisions.json`. [Example plans and verification command](examples/flows/README.md#model-directed-browser-steps)
 
 ### Review profiles
 

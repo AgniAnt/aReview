@@ -48,3 +48,19 @@ checkout total, and a checkout button that only the UI exercises), writes
 `summary.json`, and exits 1 if an expectation fails. To use the browser flows in your
 own copy, put `flows.browser.toml` at `.areview/flows.toml` on the base branch. Inside
 the worker, set `[github].tester_image` to the image from `docker/Dockerfile.tester`.
+
+## Model-directed browser steps
+
+`flows.browser.toml` links each journey to a reviewed plan under `flows/directed/`.
+The base plan defines selectors, fixture values, assertions, and which steps can
+run next. The worker sends only the plan's listed observation values and step IDs
+to the model. The resulting base sequence is replayed on head to compare the apps
+under the same actions. The runner retains screenshots, traces, video, and step logs.
+
+```sh
+uv run --extra browser python examples/flows/verify_browser.py --directed --out runs/browser-directed
+```
+
+The local verifier uses a scripted step chooser and runs three clean cases and
+three planted regressions. A hosted worker can enable this path with
+`[github].directed_flows = true`, `mode = "agent"`, and a browser tester image.

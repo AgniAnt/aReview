@@ -1,0 +1,49 @@
+# Reviewed plan for signin-flow in directed mode (areview.tester.directed). Read from
+# the base branch. Selectors, values, and assertions are fixed here; a model may only
+# pick which permitted step runs next. Fixture account only.
+
+goal = "The fixture user is refused with a wrong password, can sign in, and loses access without a session"
+start = "/"
+
+[[probe]]
+id = "heading"
+selector = "h1"
+values = ["Sign in", "Shop"]
+
+[[probe]]
+id = "status"
+selector = "#status"
+values = ["", "Sign-in failed"]
+
+[[step]]
+id = "refuse-wrong-password"
+description = "Submit the fixture user with a wrong password and see it refused"
+when = { heading = "Sign in" }
+actions = [
+  { fill = "input[name=username]", value = "alice" },
+  { fill = "input[name=password]", value = "nope" },
+  { click = "#signin button[type=submit]" },
+  { expect = "#status", equals = "Sign-in failed" },
+]
+
+[[step]]
+id = "sign-in"
+description = "Sign in with the fixture user's password"
+when = { heading = "Sign in" }
+actions = [
+  { fill = "input[name=username]", value = "alice" },
+  { fill = "input[name=password]", value = "wonderland" },
+  { click = "#signin button[type=submit]" },
+  { expect = "#who", equals = "Signed in as alice" },
+]
+
+[[step]]
+id = "lose-session"
+description = "Drop the session and see the shop send you back to sign-in"
+after = ["sign-in"]
+when = { heading = "Shop" }
+actions = [
+  { clear_session = true },
+  { goto = "/shop" },
+  { expect = "h1", equals = "Sign in" },
+]

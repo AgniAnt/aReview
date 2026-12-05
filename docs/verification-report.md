@@ -27,13 +27,13 @@ Three things were not available, and nothing below stands in for them:
 
 | Check | Result |
 |---|---|
-| Tests, macOS arm64, `browser` and `mcp` extras, npm 11.21.3 | 435 passed |
-| Tests, Ubuntu 24.04 arm64 VM | 432 passed, 3 skipped (browser test; two npm prewarm tests, no npm in the VM) |
+| Tests, macOS arm64, `browser` and `mcp` extras | 517 passed |
+| Tests, Ubuntu 24.04 arm64 VM at `327a55f` | 432 passed, 3 skipped (browser test; two npm prewarm tests, no npm in the VM) |
 | `ruff format --check`, `ruff check`, `mypy --strict`, `uv lock --check` | clean |
 
 ## Phase 4: containers, shadow mode, and egress
 
-`python docker/integration/check.py` on an Ubuntu 24.04 arm64 virtual machine with Docker 29.5.2: **41 checks passed, 0 failed**. The `--local` variant, without containers: 16 passed. Signed webhooks went through the real receiver, worker, git checkout, sandbox, model proxy, preflight, and poster. GitHub and the model service were doubles.
+`python docker/integration/check.py` on an Ubuntu 24.04 arm64 virtual machine with Docker 29.5.2: **46 checks passed, 0 failed** with model-directed browser testing enabled for the fixture. The earlier `--local` run, without containers, had 16 passing checks. Signed webhooks went through the real receiver, worker, git checkout, sandbox, model proxy, preflight, and poster. GitHub and the model service were doubles.
 
 | Area | Checked |
 |---|---|
@@ -47,6 +47,7 @@ Three things were not available, and nothing below stands in for them:
 | Injection | Phrase in the PR body flagged, wrapped as untrusted, and followed by no privileged action |
 | Tester containers | HTTP and browser regressions reported with retained evidence; 3 clean changes each with no findings; scratch directories removed |
 | Flow selection | A broken helper outside every flow's path globs: path selection ran nothing; with the selector (scripted) the approved flows ran and the sign-in regression was reported. The selector request offered only its closed-list submission |
+| Directed browser steps | The worker used the scripted model to choose approved steps, retained the decision record, and replayed the base order on head. It caught the UI checkout regression. Three clean runs produced no findings, and an out-of-list choice left the review incomplete |
 | Prewarm | A tester image built its cache from a loopback mirror; with `--network none` it installed and caught a regression. The same pull request on the unwarmed image was reported incomplete |
 
 Defects found and fixed by this work:
@@ -83,9 +84,15 @@ What the tests show, with a scripted model: the selector is given no tools; its 
 
 Costs of turning it on: Analyze no longer sees tester findings, because it runs first; the risk check is published without test evidence and then updated.
 
+### Model-directed browser steps
+
+`[github].directed_flows` lets a model choose among permitted next steps from a reviewed plan on the base app. The tester replays that order on the head app. Reviewed assertions and retained artifacts establish a regression. The worker holds the model and checks requests against the target-branch plan. The container uses `--network none`, with decisions exchanged over stdio.
+
+The tests cover steps outside the permit list, invalid observations, replay divergence, and failure handling. The browser fixture exercises multiple valid step orders and retains the decision log alongside the browser evidence. The model service in the container test is scripted.
+
 ### Phase 6 limits
 
-- Flows are scripted verification skills. A browser agent driven by a model (plan §2.2) is not built; the model only chooses among reviewed flows.
+- Directed browser testing is opt-in and depends on a reviewed plan. Model quality and cost on a live endpoint remain unmeasured.
 - In the default `paths` mode, observed behaviour does not select flows.
 - A finding from a flow chosen by behaviour or by the model may sit on a line that is not the cause.
 - Evidence is the example app only. No real application has been driven.
