@@ -1,0 +1,75 @@
+# Reviewed plan for checkout-flow in directed mode (areview.tester.directed). Read from
+# the base branch. Every order the preconditions allow ends in the same totals, so
+# the assertions hold whichever permitted step is picked. Fixture account only.
+
+goal = "A signed-in user can fill a cart, check out for the right total, and cannot check out an empty cart"
+start = "/"
+
+[[probe]]
+id = "heading"
+selector = "h1"
+values = ["Sign in", "Shop"]
+
+[[probe]]
+id = "cart"
+selector = "#cart"
+values = ["empty", "tea x1", "tea x2", "mug x1", "tea x2, mug x1", "mug x1, tea x2"]
+
+[[probe]]
+id = "order"
+selector = "#order"
+values = ["", "Checkout failed", "Order paid: 2100 cents"]
+
+[[step]]
+id = "sign-in"
+description = "Sign in with the fixture user's password"
+when = { heading = "Sign in" }
+actions = [
+  { fill = "input[name=username]", value = "alice" },
+  { fill = "input[name=password]", value = "wonderland" },
+  { click = "#signin button[type=submit]" },
+  { expect = "#who", equals = "Signed in as alice" },
+]
+
+[[step]]
+id = "add-two-teas"
+description = "Add tea to the cart twice"
+after = ["sign-in"]
+when = { heading = "Shop" }
+actions = [
+  { click = "button[data-sku=tea]" },
+  { expect = "#cart", contains = "tea x1" },
+  { click = "button[data-sku=tea]" },
+  { expect = "#cart", contains = "tea x2" },
+]
+
+[[step]]
+id = "add-mug"
+description = "Add one mug to the cart"
+after = ["sign-in"]
+when = { heading = "Shop" }
+actions = [
+  { click = "button[data-sku=mug]" },
+  { expect = "#cart", contains = "mug x1" },
+]
+
+[[step]]
+id = "check-out"
+description = "Check out the filled cart and see the right total charged"
+after = ["add-two-teas", "add-mug"]
+when = { heading = "Shop" }
+actions = [
+  { click = "#checkout" },
+  { expect = "#order", equals = "Order paid: 2100 cents" },
+  { expect = "#cart", equals = "empty" },
+]
+
+[[step]]
+id = "refuse-empty-checkout"
+description = "Try to check out while the cart is empty and see it refused"
+after = ["sign-in"]
+when = { heading = "Shop", cart = "empty" }
+actions = [
+  { click = "#checkout" },
+  { expect = "#order", equals = "Checkout failed" },
+]

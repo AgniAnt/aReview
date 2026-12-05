@@ -1,0 +1,4 @@
+name = "agent-profiles"
+mode = "agent"
+family = "openai"
+profiles = ["access-control", "data-integrity", "error-handling", "caller-compatibility"]

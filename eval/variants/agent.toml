@@ -1,0 +1,3 @@
+name = "agent"
+mode = "agent"
+family = "openai" # set to the family of AREVIEW_FRONTIER_MODEL

@@ -1,0 +1,35 @@
+# Browser variant of .areview/flows.toml: the same two skills, driven through the UI
+# with headless Chromium. Copy it over .areview/flows.toml on the base branch. The
+# tester's Python needs the `browser` extra and an installed Chromium
+# (docker/Dockerfile.tester builds such an image).
+
+[app]
+command = "{python} app/server.py"
+port = 0
+ready_path = "/healthz"
+ready_timeout = 20
+env_passthrough = ["PLAYWRIGHT_BROWSERS_PATH"] # a directory path, not a credential
+
+[[flow]]
+name = "signin-flow"
+paths = ["app/auth.py", "app/server.py", "app/web.py"]
+triggers = ["sign-in", "sign in", "login", "session"]
+command = "{python} flows/browser/signin_browser.py"
+plan = "flows/directed/signin.toml" # used only in directed mode
+bug_category = "auth-regression"
+skill = "skills/signin-flow/SKILL.md"
+description = "A user can sign in with a password and keep a session"
+model_selectable = true
+timeout = 90
+
+[[flow]]
+name = "checkout-flow"
+paths = ["app/checkout.py", "app/server.py", "app/web.py"]
+triggers = ["checkout", "cart", "purchase", "payment"]
+command = "{python} flows/browser/checkout_browser.py"
+plan = "flows/directed/checkout.toml" # used only in directed mode
+bug_category = "checkout-regression"
+skill = "skills/checkout-flow/SKILL.md"
+description = "A signed-in user can fill a cart and check out for the right total"
+model_selectable = true
+timeout = 90

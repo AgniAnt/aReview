@@ -1,0 +1,15 @@
+__pycache__/
+*.pyc
+.venv/
+.mypy_cache/
+.ruff_cache/
+.pytest_cache/
+/runs/
+/eval/seeds/
+/eval/corpus/
+/eval/corpus-trending/
+/eval/reverts/
+/eval/szz/
+/eval/labelled/
+/eval/pilot/
+/eval/seeds-flows/

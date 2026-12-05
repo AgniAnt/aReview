@@ -1,0 +1,6 @@
+name = "other-family-verifier"
+mode = "agent"
+family = "anthropic" # the family of the verifier below; must differ from the baseline
+
+[models]
+verify = "REPLACE-with-a-model-from-another-family-on-the-same-gateway"
