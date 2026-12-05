@@ -188,7 +188,7 @@ uv run python examples/flows/make_eval_records.py --out eval/seeds-flows
 uv run areview eval --dataset eval/seeds-flows/dataset.jsonl --split all --tester
 ```
 
-CI is defined in [`ci/github-actions.yml`](ci/github-actions.yml). It is not active until moved to `.github/workflows/`; the file's header has the command.
+GitHub Actions runs the test suite, browser verification, and Docker integration checks on pull requests. [CI workflow](.github/workflows/ci.yml)
 
 ## Project rules
 

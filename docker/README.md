@@ -185,6 +185,6 @@ not run, fails closed, and the worker refuses to run agent-mode reviews.
 and drives signed webhooks through the receiver, worker, sandbox, proxy, and poster
 against a fake GitHub and a fake model service. It needs Docker and outbound access to
 `outside_url` for its positive control, and no production secrets. Run it on the Linux
-host that will run the worker (the host probe is only meaningful there). The workflow in
-`ci/github-actions.yml` runs it on every pull request once enabled. It also covers
-model-assisted flow selection and a tester image prewarmed from a loopback mirror.
+host that will run the worker (the host probe is only meaningful there). The CI workflow runs it on every pull request. It also covers model-assisted flow
+selection and a tester image prewarmed from a loopback mirror.
+[CI workflow](../.github/workflows/ci.yml)

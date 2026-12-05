@@ -12,7 +12,7 @@ Three things were not available, and nothing below stands in for them:
 
 | Phase | Built | Exit criteria met | Still open |
 |---|---|---|---|
-| 0 Foundations | yes | Schema round-trip tests pass | CI has not run on GitHub; §2.1 defaults need sign-off |
+| 0 Foundations | yes | Schema round-trip tests pass | §2.1 defaults need sign-off |
 | 1 Change impact | yes | §4.1 example produces the failing caller; the binding checker answers `unknown` rather than `fails` when unsure; under 2 s on repositories of up to 250 Python files | The team has not set the speed target (see [Phase 1 timing](#phase-1-timing)) |
 | 2 Eval harness | yes | Deterministic baseline scored | 0 of the 50 real records are audited |
 | 3 Review agent | yes | Fault injection: a failed branch is `Incomplete`, never `{"bugs": []}`, including profile and flow-selection failures | Agent beating the baseline needs a model and audited records; precision bar (Q15) |
@@ -224,23 +224,16 @@ A full risk assessment over the 408 commits of the replay, 8 in parallel, took a
 
 ## CI
 
-`ci/github-actions.yml` has three jobs: tests with lint and types, browser verification, and the container check. **It has never run.** GitHub refused the push of a file under `.github/workflows/` because the available token lacks the `workflow` scope. The file passes `actionlint`. To enable it:
-
-```sh
-gh auth refresh -h github.com -s workflow
-mkdir -p .github/workflows && git mv ci/github-actions.yml .github/workflows/ci.yml
-# remove the header comment, then commit and push
-```
+GitHub Actions runs tests with lint and type checks, browser verification, and Docker integration checks. The workflow runs on pull requests, pushes to `main`, and a nightly schedule. [CI workflow](../.github/workflows/ci.yml)
 
 ## What needs a person or live access
 
-1. Enable CI (above).
-2. Confirm or replace the §2.1 defaults, including data retention (Q28).
-3. Confirm labels with `areview dataset confirm` until about 50 real records are audited (Q11).
-4. Configure a model endpoint, then run the agent eval, `refusal-smoke`, the wiki A/B, the profile A/B, the flow-selection modes, and the other experiments.
-5. Create and install the GitHub App on one or two repositories in shadow mode.
-6. Label shadow findings (`feedback shadow-sample`, `shadow-label`) and set the precision bar for `shadow-report`.
-7. After real outcomes accumulate, run `feedback holdout --human-only`.
-8. Have code owners review the risk replay and the uncovered paths before making the check required.
-9. Decide which flows to mark `model_selectable`, confirm the prewarm approach against Q29 with security, and run it against the real mirror.
-10. Run the one-week TokenEconomizer trial (Q10), if it is still wanted.
+1. Confirm or replace the §2.1 defaults, including data retention (Q28).
+2. Confirm labels with `areview dataset confirm` until about 50 real records are audited (Q11).
+3. Configure a model endpoint, then run the agent eval, `refusal-smoke`, the wiki A/B, the profile A/B, the flow-selection modes, and the other experiments.
+4. Create and install the GitHub App on one or two repositories in shadow mode.
+5. Label shadow findings (`feedback shadow-sample`, `shadow-label`) and set the precision bar for `shadow-report`.
+6. After real outcomes accumulate, run `feedback holdout --human-only`.
+7. Have code owners review the risk replay and the uncovered paths before making the check required.
+8. Decide which flows to mark `model_selectable`, confirm the prewarm approach against Q29 with security, and run it against the real mirror.
+9. Run the one-week TokenEconomizer trial (Q10), if it is still wanted.

@@ -1,12 +1,3 @@
-# NOT ACTIVE YET. GitHub only runs workflows from .github/workflows/, and the token
-# that pushed this branch did not have the `workflow` scope needed to create one there.
-# To enable it:
-#
-#   gh auth refresh -h github.com -s workflow
-#   mkdir -p .github/workflows && git mv ci/github-actions.yml .github/workflows/ci.yml
-#
-# then delete this header, commit, and push.
-
 name: ci
 
 on:
